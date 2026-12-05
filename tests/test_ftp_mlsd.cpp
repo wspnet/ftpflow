@@ -104,6 +104,95 @@ int main() {
         CHECK(!parseMlsdLine("-rw-r--r-- 1 u g 123 Jan 1 00:00 x", bad));
     }
 
+    // ---- symlinks and Linux special files (LIST / MLSD helpers) ----------
+    {
+        // Unix LIST renders a link as "bin -> usr/bin"; the name column
+        // must contain only the link name or every path is wrong.
+        std::string n = "bin -> usr/bin";
+        std::string target;
+        splitSymlinkName(n, &target);
+        CHECK(n == "bin");
+        CHECK(target == "usr/bin");
+        std::string tight = "lib->usr/lib";
+        target.clear();
+        splitSymlinkName(tight, &target);
+        CHECK(tight == "lib");
+        CHECK(target == "usr/lib");
+        std::string plain = "README";
+        target.clear();
+        splitSymlinkName(plain, &target);
+        CHECK(plain == "README");
+        CHECK(target.empty());
+
+        // Every Unix permission-string first byte is a valid entry; special
+        // files (devices/sockets/FIFOs) must not be dropped from the listing.
+        EntryType t = EntryType::Other;
+        CHECK(unixListType('d', &t) && t == EntryType::Directory);
+        CHECK(unixListType('l', &t) && t == EntryType::Symlink);
+        CHECK(unixListType('-', &t) && t == EntryType::File);
+        CHECK(unixListType('c', &t) && t == EntryType::Other);   // /dev/null
+        CHECK(unixListType('b', &t) && t == EntryType::Other);   // block dev
+        CHECK(unixListType('s', &t) && t == EntryType::Other);   // socket
+        CHECK(unixListType('p', &t) && t == EntryType::Other);   // FIFO
+        CHECK(!unixListType('0', &t));   // DOS listing -> DOS parser
+        CHECK(!unixListType('t', &t));   // "total N" -> ignored
+    }
+    {
+        // ProFTPD-style MLSD symlink with the target in the type fact.
+        Entry s;
+        CHECK(parseMlsdLine(
+            "type=OS.unix=slink:/usr/bin;size=7;modify=20260116070000; bin",
+            s));
+        CHECK(s.name == "bin");
+        CHECK(s.type == EntryType::Symlink);
+        CHECK(s.linkTarget == "/usr/bin");
+        CHECK(s.linkKind == LinkTargetKind::Unknown);
+
+        Entry s2;
+        CHECK(parseMlsdLine("type=OS.unix=symlink; etc", s2));
+        CHECK(s2.type == EntryType::Symlink);
+        CHECK(s2.linkTarget.empty());
+
+        // Servers that omit `type` but send UNIX.mode with the S_IFLNK bit.
+        Entry s3;
+        CHECK(parseMlsdLine("UNIX.mode=0120777;size=7; sbin", s3));
+        CHECK(s3.type == EntryType::Symlink);
+        CHECK(s3.permissions == 0120777);
+
+        // Linux special files must not vanish from the listing.
+        Entry dev;
+        CHECK(parseMlsdLine("type=OS.unix=chr; null", dev));
+        CHECK(dev.type == EntryType::Other && dev.name == "null");
+
+        // RFC 3659 fact names are case-insensitive.
+        Entry ci;
+        CHECK(parseMlsdLine("Type=file;Size=9; a.txt", ci));
+        CHECK(ci.type == EntryType::File && ci.size == 9);
+
+        // No type fact: infer from UNIX.mode instead of dropping the row.
+        Entry md;
+        CHECK(parseMlsdLine("UNIX.mode=0040755; sub", md));
+        CHECK(md.type == EntryType::Directory);
+    }
+    {
+        // The UI/transfer helpers: only a *resolved* folder link behaves as
+        // a directory; unresolved FTP links stay conservative but still look
+        // like folder shortcuts.
+        Entry linkDir; linkDir.type = EntryType::Symlink;
+        linkDir.linkKind = LinkTargetKind::Directory;
+        Entry linkFile; linkFile.type = EntryType::Symlink;
+        linkFile.linkKind = LinkTargetKind::File;
+        Entry unknown; unknown.type = EntryType::Symlink;
+        CHECK(isNavigableDir(linkDir));
+        CHECK(!isNavigableDir(linkFile));
+        CHECK(!isNavigableDir(unknown));
+        CHECK(isFolderLike(linkDir));
+        CHECK(isFolderLike(unknown));
+        CHECK(!isFolderLike(linkFile));
+        Entry real; real.type = EntryType::Directory;
+        CHECK(isNavigableDir(real) && isFolderLike(real));
+    }
+
     // ---- timestamp parsing (UTC) ----------------------------------------
     {
         // 1970-01-01 00:00:00 -> 0.

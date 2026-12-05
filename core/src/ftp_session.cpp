@@ -97,12 +97,11 @@ bool parseUnixListLine(const std::string& line, Entry& e) {
     // "-rw-r--r-- 1 owner group 12345 Jan 12 09:33 name" / "drwx... d name"
     // Exactly 8 fields precede the name (perms links owner group size mon
     // day time-or-year); the name is the tail, spaces included.
+    // Linux special files (c/b/s/p) are kept as Other instead of being
+    // dropped: /dev, sockets and FIFOs must show up in the listing.
     if (line.size() < 10) return false;
-    const char c0 = line[0];
-    if (c0 == 'd') e.type = EntryType::Directory;
-    else if (c0 == 'l') e.type = EntryType::Symlink;
-    else if (c0 == '-') e.type = EntryType::File;
-    else return false;
+    if (!unixListType(line[0], &e.type)) return false;
+    const bool isLink = e.type == EntryType::Symlink;
 
     // Tokenize; unix lines have >= 9 fields, we stop after 8.
     std::vector<std::string> tok;
@@ -116,7 +115,17 @@ bool parseUnixListLine(const std::string& line, Entry& e) {
     if (tok.size() < 8) return false;
     // Advance past the spaces separating field 8 from the name.
     while (i < line.size() && line[i] == ' ') ++i;
-    const std::string name = trim(line.substr(i));
+    std::string name = trim(line.substr(i));
+    // Unix LIST renders symlinks as "bin -> usr/bin". Keep just the link
+    // name in the name column (otherwise every path built from it is wrong
+    // and the row is impossible to open); the target goes to linkTarget so
+    // the UI can show it in a tooltip.
+    if (isLink) {
+        splitSymlinkName(name, &e.linkTarget);
+        // FTP has no way to resolve the target without a second round trip;
+        // the UI probes the link when the user double-clicks it.
+        e.linkKind = LinkTargetKind::Unknown;
+    }
     if (name.empty()) return false;
     e.name = name;
     e.size = std::strtoull(tok[4].c_str(), nullptr, 10);
@@ -235,6 +244,43 @@ std::size_t readFromFile(char* ptr, std::size_t sz, std::size_t nm,
 // a previous call (open()'s PWD sink); route any stray body into the void.
 std::size_t discardData(char*, std::size_t sz, std::size_t nm, void*) {
     return sz * nm;
+}
+
+// A session is now REUSED across many files, so one easy handle performs
+// many different requests (PWD, MKD quotes, SIZE, STOR, RETR). Detach the
+// per-call FILE*/stack buffer after each request: otherwise a later NOBODY
+// operation can still call a write callback holding a closed FILE* or a
+// destroyed local std::string. Every operation installs its own callbacks
+// before its next perform().
+void detachCurlIo(CURL* easy) {
+    ::curl_easy_setopt(easy, CURLOPT_WRITEFUNCTION, discardData);
+    ::curl_easy_setopt(easy, CURLOPT_WRITEDATA, nullptr);
+    ::curl_easy_setopt(easy, CURLOPT_READDATA, nullptr);
+}
+
+// A session is reused for MANY requests (PWD, MKD quotes, SIZE, STOR,
+// RETR), and libcurl keeps most CURLOPT_* values until they are explicitly
+// changed. Anything set for one file therefore leaks into the next one.
+// The nastiest leak is CURLOPT_RESUME_FROM_LARGE: download() only cleared
+// it on the SUCCESS path, so once a resumed download failed, every later
+// file on that worker sent "REST <old offset>". The server's 150 reply
+// announces the FULL size while only size-offset bytes arrive, and curl
+// reports CURLE_PARTIAL_FILE ("Transferred a partial file") -- which then
+// cascades to every remaining download on that connection.
+//
+// Reset every per-transfer option before each operation. Note this is NOT
+// curl_easy_reset(): that would drop URL/USERPWD/progress callbacks (and
+// with them the pooled control connection setup), while these setopts leave
+// the live connection intact.
+void resetPerTransferOptions(CURL* easy) {
+    ::curl_easy_setopt(easy, CURLOPT_RESUME_FROM_LARGE, (curl_off_t)0);
+    ::curl_easy_setopt(easy, CURLOPT_APPEND, 0L);
+    ::curl_easy_setopt(easy, CURLOPT_UPLOAD, 0L);
+    ::curl_easy_setopt(easy, CURLOPT_NOBODY, 0L);
+    ::curl_easy_setopt(easy, CURLOPT_QUOTE, nullptr);
+    ::curl_easy_setopt(easy, CURLOPT_POSTQUOTE, nullptr);
+    ::curl_easy_setopt(easy, CURLOPT_RANGE, nullptr);
+    detachCurlIo(easy);
 }
 
 // FTPFLOW_FTP_VERBOSE=1 -> CURLOPT_VERBOSE trace on stderr. Off by default;
@@ -398,7 +444,12 @@ bool parseMlsdLine(const std::string& line, Entry& e) {
 
     e = Entry{};
     e.name = name;
-    // Walk the ';'-separated facts.
+    // Collect the facts first: the entry type may come from `type` OR from
+    // `UNIX.mode` (some servers omit `type` entirely), and fact names are
+    // case-insensitive per RFC 3659.
+    std::string typeVal;
+    std::uint32_t unixMode = 0;
+    bool haveUnixMode = false;
     std::size_t i = 0;
     while (i < facts.size()) {
         std::size_t semi = facts.find(';', i);
@@ -406,25 +457,60 @@ bool parseMlsdLine(const std::string& line, Entry& e) {
             i, semi == std::string::npos ? std::string::npos : semi - i);
         const std::size_t eq = fact.find('=');
         if (eq != std::string::npos) {
-            const std::string key = fact.substr(0, eq);
+            std::string key = fact.substr(0, eq);
+            for (char& c : key)
+                c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
             const std::string val = fact.substr(eq + 1);
             if (key == "type") {
-                if (val == "file") e.type = EntryType::File;
-                else if (val == "dir") e.type = EntryType::Directory;
-                else if (val == "cdir" || val == "pdir") e.type = EntryType::Directory;
-                else if (val.find("link") != std::string::npos ||
-                         val == "OS.unix=symlink") e.type = EntryType::Symlink;
-                else e.type = EntryType::Other;
+                typeVal = val;
             } else if (key == "size") {
                 e.size = std::strtoull(val.c_str(), nullptr, 10);
             } else if (key == "modify") {
                 e.mtimeUnix = parseMlsdTimestamp(val);
-            } else if (key == "UNIX.mode") {
-                e.permissions = (std::uint32_t)std::strtoul(val.c_str(), nullptr, 8);
+            } else if (key == "unix.mode") {
+                e.permissions =
+                    (std::uint32_t)std::strtoul(val.c_str(), nullptr, 8);
+                unixMode = e.permissions;
+                haveUnixMode = true;
             }
         }
         if (semi == std::string::npos) break;
         i = semi + 1;
+    }
+
+    constexpr std::uint32_t kS_IFMT  = 0170000;
+    constexpr std::uint32_t kS_IFDIR = 0040000;
+    constexpr std::uint32_t kS_IFREG = 0100000;
+    constexpr std::uint32_t kS_IFLNK = 0120000;
+
+    if (typeVal == "file") {
+        e.type = EntryType::File;
+    } else if (typeVal == "dir" || typeVal == "cdir" || typeVal == "pdir") {
+        e.type = EntryType::Directory;
+    } else if (!typeVal.empty() && (typeVal.find("link") != std::string::npos ||
+                                    typeVal == "OS.unix=symlink")) {
+        // ProFTPD: "type=OS.unix=slink:/usr/bin"; others use
+        // "type=OS.unix=symlink" or plain "type=link".
+        e.type = EntryType::Symlink;
+        const std::size_t colon = typeVal.find(':');
+        if (colon != std::string::npos)
+            e.linkTarget = typeVal.substr(colon + 1);
+    } else if (haveUnixMode && (unixMode & kS_IFMT) == kS_IFLNK) {
+        e.type = EntryType::Symlink;
+    } else if (typeVal.empty() && haveUnixMode) {
+        if ((unixMode & kS_IFMT) == kS_IFDIR) e.type = EntryType::Directory;
+        else if ((unixMode & kS_IFMT) == kS_IFREG) e.type = EntryType::File;
+        else e.type = EntryType::Other;
+    } else {
+        // OS.unix=chr/blk/fifo/sock: Linux special files. Keep the row so
+        // the listing is complete instead of silently dropping it.
+        e.type = EntryType::Other;
+    }
+
+    if (e.type == EntryType::Symlink) {
+        e.linkKind = LinkTargetKind::Unknown;  // FTP cannot resolve targets
+        if (e.linkTarget.empty())
+            splitSymlinkName(e.name, &e.linkTarget);  // MLSD "name -> target"
     }
     return true;
 }
@@ -550,6 +636,11 @@ FtpResult FtpSession::open(const FtpOptions& opt) {
     // Clear the whole-transfer ceiling set above so later transfers (large
     // uploads/downloads) are not cut off at 30s.
     ::curl_easy_setopt(impl_->easy, CURLOPT_TIMEOUT_MS, 0L);
+    // The PWD sink above was a STACK buffer that is now gone. A reused
+    // session performs many more requests (MKD quotes, STOR, RETR), so
+    // never leave that dangling WRITEDATA behind -- and start every session
+    // with a clean per-transfer option set.
+    resetPerTransferOptions(impl_->easy);
     if (rc != CURLE_OK) {
         impl_->errBuf[sizeof(impl_->errBuf) - 1] = '\0';
         impl_->lastErr = *impl_->errBuf ? impl_->errBuf
@@ -646,6 +737,10 @@ ListingPage FtpSession::list(const std::string& dir) {
         if (userEncoding == "auto" && !isValidUtf8(e.name))
             opt_.encoding = "gbk";  // lock before converting
         e.name = toUtf8(e.name, userEncoding);
+        // Symlink targets share the server's filename encoding; convert them
+        // too so the tooltip does not show mojibake on GBK servers.
+        if (!e.linkTarget.empty())
+            e.linkTarget = toUtf8(e.linkTarget, userEncoding);
     }
     // A listing that produced no entries can hide two very different things:
     // a genuinely empty directory, or a server whose MLSD/LIST payload the
@@ -703,6 +798,8 @@ ListingPage FtpSession::listAll(const std::string& dir) {
         if (userEncoding == "auto" && !isValidUtf8(e.name))
             opt_.encoding = "gbk";
         e.name = toUtf8(e.name, userEncoding);
+        if (!e.linkTarget.empty())
+            e.linkTarget = toUtf8(e.linkTarget, userEncoding);
     }
     return page;
 }
@@ -766,6 +863,7 @@ FtpResult FtpSession::size(const std::string& remotePath,
     if (!opened_ || !impl_ || !impl_->easy)
         return {FtpStatus::IoError, "session not open"};
 
+    resetPerTransferOptions(impl_->easy);
     std::string sink;
     ::curl_easy_setopt(impl_->easy, CURLOPT_URL, makeUrl(opt_, remotePath, false).c_str());
     ::curl_easy_setopt(impl_->easy, CURLOPT_WRITEFUNCTION, appendToString);
@@ -773,6 +871,7 @@ FtpResult FtpSession::size(const std::string& remotePath,
     ::curl_easy_setopt(impl_->easy, CURLOPT_NOBODY, 1L);
     CURLcode rc = ::curl_easy_perform(impl_->easy);
     ::curl_easy_setopt(impl_->easy, CURLOPT_NOBODY, 0L);
+    detachCurlIo(impl_->easy);   // `sink` is a local; detach before reuse
     if (rc != CURLE_OK)
         return {FtpStatus::DownloadFailed,
                 std::string("SIZE: ") + ::curl_easy_strerror(rc), rc};
@@ -814,6 +913,11 @@ FtpResult FtpSession::download(const std::string& remotePath,
     if (!opened_ || !impl_ || !impl_->easy)
         return {FtpStatus::IoError, "session not open"};
 
+    // This easy handle is shared by many files: never inherit a REST offset,
+    // NOBODY flag or QUOTE list from the previous request.
+    resetPerTransferOptions(impl_->easy);
+    impl_->xfer.lastBytes = 0;
+
     const char* mode = resumeBytes > 0 ? "ab" : "wb";
     std::FILE* f = openLocalFile(localPath, mode);
     if (!f) return {FtpStatus::IoError, "cannot open local " + localPath};
@@ -828,7 +932,14 @@ FtpResult FtpSession::download(const std::string& remotePath,
                            static_cast<curl_off_t>(resumeBytes));
     CURLcode rc = ::curl_easy_perform(impl_->easy);
     std::fclose(f);
+    detachCurlIo(impl_->easy);   // f is closed; never reuse this WRITEDATA
     impl_->xfer.ctl = nullptr;
+    // Clear the REST offset on EVERY exit path. The old code only did this
+    // on success, so a failed resumed download poisoned the whole reused
+    // session: the next file inherited "REST N", got fewer bytes than the
+    // server announced and failed with CURLE_PARTIAL_FILE, which in turn
+    // poisoned the next one, cascading through the queue.
+    ::curl_easy_setopt(impl_->easy, CURLOPT_RESUME_FROM_LARGE, (curl_off_t)0);
     // Bytes actually delivered to the write callback in THIS call. Do not use
     // CONTENT_LENGTH (the announced size): it may be absent or stale and says
     // nothing about how much really arrived -- truncation detection depends
@@ -840,22 +951,30 @@ FtpResult FtpSession::download(const std::string& remotePath,
         if (sz > 0) movedThisCall = static_cast<std::uint64_t>(sz);
     }
     if (bytesMoved) *bytesMoved = movedThisCall;
-    if (rc == CURLE_ABORTED_BY_CALLBACK) {
-        if (resumeBytes > 0)
-            ::curl_easy_setopt(impl_->easy, CURLOPT_RESUME_FROM_LARGE,
-                               static_cast<curl_off_t>(0));
+    if (rc == CURLE_ABORTED_BY_CALLBACK)
         return {FtpStatus::Canceled, "canceled by caller", rc};
-    }
     if (rc != CURLE_OK) {
-        // CURLE_PARTIAL_FILE (link dropped mid-transfer) is a FAILURE: the
-        // local file is truncated. Reporting success here previously marked
-        // incomplete files Done with no way to tell.
+        // The local file is truncated. Leaving it behind is worse than
+        // losing the prefix: the user sees a "downloaded" file that is
+        // actually broken, and any later resume appends to corrupt data.
+        // Remove it so a retry (or a manual "reset and requeue") always
+        // starts from a clean slate. Cancel keeps the prefix intentionally.
+        removeLocalFileUtf8(localPath);
+        if (rc == CURLE_PARTIAL_FILE) {
+            curl_off_t expected = 0;
+            ::curl_easy_getinfo(impl_->easy,
+                                CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &expected);
+            std::string msg = "download: Transferred a partial file";
+            if (expected > 0)
+                msg += " (received " + std::to_string(movedThisCall) +
+                       " / expected " +
+                       std::to_string(static_cast<std::uint64_t>(expected)) +
+                       " bytes)";
+            return {FtpStatus::DownloadFailed, msg, rc};
+        }
         return {FtpStatus::DownloadFailed,
                 std::string("download: ") + ::curl_easy_strerror(rc), rc};
     }
-    if (resumeBytes > 0)
-        ::curl_easy_setopt(impl_->easy, CURLOPT_RESUME_FROM_LARGE,
-                           static_cast<curl_off_t>(0));
     return {};
 }
 
@@ -867,6 +986,10 @@ FtpResult FtpSession::upload(const std::string& localPath,
     if (bytesMoved) *bytesMoved = 0;
     if (!opened_ || !impl_ || !impl_->easy)
         return {FtpStatus::IoError, "session not open"};
+
+    // Same hygiene as download(): this handle is reused across many files.
+    resetPerTransferOptions(impl_->easy);
+    impl_->xfer.lastBytes = 0;
 
     std::FILE* f = openLocalFile(localPath, "rb");
     if (!f) return {FtpStatus::IoError, "cannot open local " + localPath};
@@ -891,6 +1014,7 @@ FtpResult FtpSession::upload(const std::string& localPath,
 
     CURLcode rc = ::curl_easy_perform(impl_->easy);
     std::fclose(f);
+    detachCurlIo(impl_->easy);   // f is closed; never reuse this READDATA
     impl_->xfer.ctl = nullptr;
     ::curl_easy_setopt(impl_->easy, CURLOPT_UPLOAD, 0L);
     if (resumeBytes > 0)
@@ -968,6 +1092,9 @@ FtpResult FtpSession::quoteCommand(const std::string& cwdDir,
     // root (e.g. /zmailvip163com8), so the internal path "/wwwroot" must be
     // sent as "/zmailvip163com8/wwwroot"; an un-prefixed "/wwwroot" resolves
     // against the physical root and is rejected with 550.
+    // Clear per-transfer options BEFORE installing this call's QUOTE list
+    // (resetPerTransferOptions sets QUOTE to nullptr).
+    resetPerTransferOptions(impl_->easy);
     const std::string absCwd = toServerAbsPath(cwdDir);
     struct curl_slist* quote = nullptr;
     quote = ::curl_slist_append(
@@ -977,6 +1104,9 @@ FtpResult FtpSession::quoteCommand(const std::string& cwdDir,
                        makeUrl(opt_, "/", true).c_str());
     ::curl_easy_setopt(impl_->easy, CURLOPT_QUOTE, quote);
     ::curl_easy_setopt(impl_->easy, CURLOPT_NOBODY, 1L);
+    // NOBODY requests carry no body: make sure a previous STOR/RETR does
+    // not leave a write callback pointing at a closed FILE*.
+    detachCurlIo(impl_->easy);
     CURLcode rc = ::curl_easy_perform(impl_->easy);
     ::curl_slist_free_all(quote);
     ::curl_easy_setopt(impl_->easy, CURLOPT_QUOTE, nullptr);
@@ -1130,6 +1260,9 @@ FtpResult FtpSession::rename(const std::string& from, const std::string& to) {
                        makeUrl(opt_, "/", true).c_str());
     ::curl_easy_setopt(impl_->easy, CURLOPT_QUOTE, quote);
     ::curl_easy_setopt(impl_->easy, CURLOPT_NOBODY, 1L);
+    // NOBODY requests carry no body: make sure a previous STOR/RETR does
+    // not leave a write callback pointing at a closed FILE*.
+    detachCurlIo(impl_->easy);
     CURLcode rc = ::curl_easy_perform(impl_->easy);
     ::curl_slist_free_all(quote);
     ::curl_easy_setopt(impl_->easy, CURLOPT_QUOTE, nullptr);

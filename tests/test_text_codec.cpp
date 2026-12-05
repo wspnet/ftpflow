@@ -75,6 +75,23 @@ int main() {
     // Full round-trip: UTF-8 -> GBK -> UTF-8 recovers the original name.
     CHECK(toUtf8(fromUtf8(zhUtf8, "gbk"), "gbk") == zhUtf8);
 
+    // ---- removeLocalFileUtf8: truncated-download cleanup -----------------
+    // std::remove() goes through the ANSI code page and silently fails on a
+    // Chinese path, which would leave a corrupt partial download behind.
+    {
+        const std::string p = "ftpflow_中文删除测试.tmp";
+        std::FILE* f = openLocalFile(p, "wb");
+        CHECK(f != nullptr);
+        if (f) {
+            std::fwrite("abc", 1, 3, f);
+            std::fclose(f);
+        }
+        CHECK(localFileSizeUtf8(p) == 3);
+        CHECK(removeLocalFileUtf8(p));
+        CHECK(localFileSizeUtf8(p) == 0);
+        CHECK(removeLocalFileUtf8(p));   // already absent is still success
+    }
+
     std::printf("text_codec: %d checks, %d failed\n", g_checks, g_failed);
     return g_failed == 0 ? 0 : 1;
 }

@@ -690,6 +690,137 @@ int main() {
         std::remove(req.localPath.c_str());
     }
 
+    // ---- transient FTP error classification (regression) ----------------
+    // The real log line was "download: Transferred a partial file". The old
+    // case-sensitive check looked for "Partial file" (capital P) and NEVER
+    // matched, so truncated downloads went straight to Failed with no
+    // automatic retry and the user had to click "reset and requeue".
+    {
+        using ftpflow::FtpResult;
+        using ftpflow::FtpStatus;
+
+        const FtpResult partial{FtpStatus::DownloadFailed,
+                                "download: Transferred a partial file", 18};
+        CHECK(ftpflow::isTransientFtpError(partial));
+        const FtpResult partialNoCode{FtpStatus::DownloadFailed,
+                                      "download: Transferred a partial file", 0};
+        CHECK(ftpflow::isTransientFtpError(partialNoCode));
+        const FtpResult partialMixed{FtpStatus::DownloadFailed,
+                                     "DOWNLOAD: TRANSFERRED A PARTIAL FILE", 0};
+        CHECK(ftpflow::isTransientFtpError(partialMixed));
+        const FtpResult uploadTimeout{FtpStatus::UploadFailed,
+                                      "upload: Timeout was reached", 28};
+        CHECK(ftpflow::isTransientFtpError(uploadTimeout));
+        const FtpResult pwdTimeout{
+            FtpStatus::ConnectFailed,
+            "connect/auth check (PWD): Connection timed out after 10001 milliseconds",
+            28};
+        CHECK(ftpflow::isTransientFtpError(pwdTimeout));
+        const FtpResult recvReset{
+            FtpStatus::DownloadFailed,
+            "download: Recv failure: Connection was reset", 56};
+        CHECK(ftpflow::isTransientFtpError(recvReset));
+        const FtpResult gotNothing{FtpStatus::DownloadFailed,
+                                   "download: Server returned nothing", 52};
+        CHECK(ftpflow::isTransientFtpError(gotNothing));
+
+        // Non-transient: must fail immediately, never retried.
+        const FtpResult auth{FtpStatus::AuthFailed, "login denied", 67};
+        CHECK(!ftpflow::isTransientFtpError(auth));
+        const FtpResult notFound{FtpStatus::DownloadFailed,
+                                 "download: Remote file not found", 78};
+        CHECK(!ftpflow::isTransientFtpError(notFound));
+        const FtpResult canceled{FtpStatus::Canceled, "canceled by caller", 42};
+        CHECK(!ftpflow::isTransientFtpError(canceled));
+        const FtpResult ok{FtpStatus::Ok, "", 0};
+        CHECK(!ftpflow::isTransientFtpError(ok));
+        const FtpResult localIo{FtpStatus::IoError,
+                                "cannot open local C:/x/y.bin", 0};
+        CHECK(!ftpflow::isTransientFtpError(localIo));
+    }
+
+    // ---- Compress -> Store fallback on hosts without zstd (regression) ---
+    // Real failure: "remote exit 127: bash: zstd: command not found" when
+    // auto-Decide picked the exec-channel compressed push against a minimal
+    // AlmaLinux 9 host. The default agent is `zstd -d -c - -o {file}`, so a
+    // host without the binary must be downgraded to ordinary SFTP.
+    {
+        using ftpflow::TransferMode;
+        CHECK(ftpflow::compressNeedsStoreFallback(
+            TransferMode::Compress, false, false));
+        CHECK(!ftpflow::compressNeedsStoreFallback(
+            TransferMode::Compress, false, true));
+        // A user-supplied agent (e.g. a deployed ftpcli zdecode) is an
+        // explicit choice: never override it because `zstd` is missing.
+        CHECK(!ftpflow::compressNeedsStoreFallback(
+            TransferMode::Compress, true, false));
+        CHECK(!ftpflow::compressNeedsStoreFallback(
+            TransferMode::Store, false, false));
+        CHECK(!ftpflow::compressNeedsStoreFallback(
+            TransferMode::Ftz1, false, false));
+        // The default template really is the system-zstd command.
+        CHECK(ftpflow::sshDefaultPushCommandTemplate().find("zstd -d") !=
+              std::string::npos);
+    }
+
+    // ---- priority scheduling: stable order while the queue is paused ----
+    // Real UX requirement: right-click -> priority must change what runs
+    // next, not merely relabel a row. One worker + pauseAll makes the
+    // Started event order a deterministic observation of the pending queue.
+    {
+        using ftpflow::TransferPriority;
+        CHECK(ftpflow::transferPriorityRank(TransferPriority::Highest) >
+              ftpflow::transferPriorityRank(TransferPriority::High));
+        CHECK(ftpflow::transferPriorityRank(TransferPriority::High) >
+              ftpflow::transferPriorityRank(TransferPriority::Medium));
+        CHECK(ftpflow::transferPriorityRank(TransferPriority::Medium) >
+              ftpflow::transferPriorityRank(TransferPriority::Low));
+        CHECK(std::string(ftpflow::transferPriorityName(
+                  TransferPriority::Highest)) == "最高");
+
+        std::vector<std::uint64_t> startedIds;
+        std::mutex startedMu;
+        ftpflow::TransferQueue q(1, 50);
+        q.setEventCallback([&](const ftpflow::TransferEvent& e) {
+            if (e.kind != ftpflow::TransferEvent::Kind::Started) return;
+            std::lock_guard<std::mutex> lk(startedMu);
+            startedIds.push_back(e.jobId);
+        });
+        q.pauseAll();
+
+        std::vector<std::uint64_t> ids;
+        for (int i = 0; i < 7; ++i) {
+            ftpflow::TransferRequest req;
+            req.protocol = ftpflow::BackendKind::Ftp;
+            req.direction = ftpflow::TransferDirection::Upload;
+            req.localPath = "C:/does-not-matter-priority.bin";
+            req.remotePath = "/priority.bin";
+            req.ftp.host = "127.0.0.1";
+            req.ftp.port = 1;              // fails fast once it starts
+            req.ftp.connectTimeoutMs = 2000;
+            ids.push_back(q.enqueue(req));
+            CHECK(q.priority(ids.back()) == TransferPriority::Medium);
+        }
+
+        CHECK(q.setPriority(ids[0], TransferPriority::Low));       // id 1
+        CHECK(q.setPriority(ids[1], TransferPriority::Highest));   // id 2
+        CHECK(q.setPriority(ids[3], TransferPriority::High));      // id 4
+        CHECK(q.setPriority(ids[4], TransferPriority::Highest));   // id 5
+        CHECK(q.setPriority(ids[5], TransferPriority::High));      // id 6
+        // Promote then demote id 3. It must return to its ORIGINAL FIFO
+        // position ahead of id 7, not behind it because of the temporary
+        // promotion.
+        CHECK(q.setPriority(ids[2], TransferPriority::High));
+        CHECK(q.setPriority(ids[2], TransferPriority::Medium));
+        CHECK(!q.setPriority(999999, TransferPriority::Highest));
+
+        q.resumeAll();
+        q.waitAll();
+        const std::vector<std::uint64_t> expected{
+            ids[1], ids[4], ids[3], ids[5], ids[2], ids[6], ids[0]};
+        CHECK(startedIds == expected);
+    }
+
     std::printf("%d checks, %d failed\n", g_checks, g_failed);
     if (g_failed == 0) std::printf("ALL TRANSFER-QUEUE TESTS PASSED\n");
     return g_failed == 0 ? 0 : 1;

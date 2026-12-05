@@ -91,6 +91,54 @@ int main(int argc, char** argv) {
               "unknown ext -> <EXT> 文件");
     }
 
+    // ---- symlinks / Linux special files --------------------------------
+    {
+        ftpflow::Entry s;
+        s.name = "bin";
+        s.type = ftpflow::EntryType::Symlink;
+        s.linkKind = ftpflow::LinkTargetKind::Directory;
+        check(ftpflow::fileTypeText(s) ==
+                  QStringLiteral("快捷方式（文件夹）"),
+              "folder symlink -> 快捷方式（文件夹）");
+        check(ftpflow::isNavigableDir(s), "folder symlink navigable");
+        check(ftpflow::isFolderLike(s), "folder symlink folder-like");
+        s.linkKind = ftpflow::LinkTargetKind::File;
+        check(ftpflow::fileTypeText(s) ==
+                  QStringLiteral("快捷方式（文件）"),
+              "file symlink -> 快捷方式（文件）");
+        check(!ftpflow::isNavigableDir(s), "file symlink is not a folder");
+        check(!ftpflow::isFolderLike(s), "file symlink grouped with files");
+        s.linkKind = ftpflow::LinkTargetKind::Unknown;
+        check(ftpflow::fileTypeText(s) == QStringLiteral("快捷方式"),
+              "unresolved FTP symlink -> 快捷方式");
+        check(!ftpflow::isNavigableDir(s),
+              "unresolved link stays conservative for transfers");
+        check(ftpflow::isFolderLike(s),
+              "unresolved link drawn as a folder shortcut");
+
+        ftpflow::Entry dev;
+        dev.name = "null";
+        dev.type = ftpflow::EntryType::Other;
+        check(ftpflow::fileTypeText(dev) == QStringLiteral("文件"),
+              "Linux device/socket -> 文件, not a bogus extension");
+    }
+
+    // ---- initial listing order keeps folder shortcuts with folders -----
+    {
+        ftpflow::Entry f;
+        f.name = "a.txt"; f.type = ftpflow::EntryType::File;
+        ftpflow::Entry l;
+        l.name = "bin"; l.type = ftpflow::EntryType::Symlink;
+        l.linkKind = ftpflow::LinkTargetKind::Unknown;
+        ftpflow::Entry d;
+        d.name = "etc"; d.type = ftpflow::EntryType::Directory;
+        std::vector<ftpflow::Entry> v = {f, l, d};
+        ftpflow::sortDirFirst(v);
+        check(v.size() == 3 && v[0].name == "bin" &&
+                  v[1].name == "etc" && v[2].name == "a.txt",
+              "folder shortcut sorts with folders, plain file last");
+    }
+
     // ---- build a fixture with mixed dirs and files ----------------------
     QTemporaryDir dir;
     check(dir.isValid(), "temp dir created");

@@ -159,9 +159,19 @@ SshResult sshPushFile(SshExec& ssh, const std::string& localPath,
         return {SshStatus::IoError, "remote command did not exit in time"};
     }
     if (ssh.exitCode() != 0) {
-        return {SshStatus::IoError,
-                "remote exit " + std::to_string(ssh.exitCode()) +
-                    (remoteErr.empty() ? "" : ": " + trimTail(remoteErr))};
+        std::string msg =
+            "remote exit " + std::to_string(ssh.exitCode()) +
+            (remoteErr.empty() ? "" : ": " + trimTail(remoteErr));
+        // 127 is the shell's "command not found". The default push agent is
+        // `zstd -d -c - -o {file}`; minimal Linux images omit that package,
+        // which used to surface as a bare "bash: zstd: command not found"
+        // after the entire file had already been streamed. Give an
+        // actionable hint for the custom-template / stale-capability cases.
+        if (ssh.exitCode() == 127) {
+            msg += "；远端 shell 找不到解压程序（默认需要 zstd），"
+                   "可在服务器安装 zstd，或在站点「解压命令」中填入可用的 agent 命令";
+        }
+        return {SshStatus::IoError, msg};
     }
     if (out) *out = st;
     return {};

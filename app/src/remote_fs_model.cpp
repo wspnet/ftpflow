@@ -240,6 +240,20 @@ void RemoteFsModel::enterDir(const std::string& dir) {
     endResetModel();
 }
 
+void RemoteFsModel::tryEnterDir(const std::string& dir) {
+    if (!connected_) return;
+    ++navGen_;
+    Task t;
+    t.kind = Task::Kind::List;
+    t.dir = dir;
+    t.generation = navGen_;
+    t.probe = true;
+    pushTask(std::move(t));
+    // Deliberately keep entries_ / currentPath_ / pathEdit untouched. A
+    // symlink may point at a plain file (or be dangling), in which case the
+    // listing fails and the user must stay in the directory they came from.
+}
+
 void RemoteFsModel::goUp() {
     if (currentPath_.empty() || currentPath_ == "/" ||
         currentPath_ == ".") return;
@@ -309,7 +323,13 @@ std::string RemoteFsModel::nameAt(const QModelIndex& idx) const {
 bool RemoteFsModel::isDir(const QModelIndex& idx) const {
     if (!idx.isValid() || idx.row() >= static_cast<int>(entries_.size()))
         return false;
-    return entryAt(idx.row()).type == EntryType::Directory;
+    return isNavigableDir(entryAt(idx.row()));
+}
+
+bool RemoteFsModel::isSymlink(const QModelIndex& idx) const {
+    if (!idx.isValid() || idx.row() >= static_cast<int>(entries_.size()))
+        return false;
+    return entryAt(idx.row()).type == EntryType::Symlink;
 }
 
 bool RemoteFsModel::isParentRow(const QModelIndex& idx) const {
@@ -341,6 +361,8 @@ void RemoteFsModel::removeEntries(const QModelIndexList& rows) {
         if (isParentRow(idx)) continue;   // never delete ".."
         OpTarget tgt;
         tgt.path = joinRemote(currentPath_, entryAt(idx.row()).name);
+        // A symlink is NEVER a directory here: recursive removal must delete
+        // only the link itself, never walk into and delete its target.
         tgt.isDir = entryAt(idx.row()).type == EntryType::Directory;
         t.targets.push_back(std::move(tgt));
     }
@@ -370,7 +392,8 @@ void RemoteFsModel::renameEntry(const QModelIndex& idx,
     t.generation = navGen_;
     OpTarget tgt;
     tgt.path = pathAt(idx);
-    tgt.isDir = isDir(idx);
+    // Same rule as remove: a symlink stays a link, never a directory.
+    tgt.isDir = entryAt(idx.row()).type == EntryType::Directory;
     t.targets.push_back(std::move(tgt));
     emit opStarted(QString("正在重命名：%1…")
                        .arg(QString::fromStdString(nameAt(idx))));
@@ -454,11 +477,20 @@ QVariant RemoteFsModel::data(const QModelIndex& idx, int role) const {
         return int(Qt::AlignRight | Qt::AlignVCenter);
     if (role == Qt::DecorationRole && idx.column() == ColName)
         return fileIcon(e);
+    // Symlink tooltip: show where the shortcut actually points, the same
+    // information "ls -l" prints after the arrow.
+    if (role == Qt::ToolTipRole) {
+        if (e.type != EntryType::Symlink) return {};
+        return e.linkTarget.empty()
+            ? QStringLiteral("快捷方式")
+            : QStringLiteral("快捷方式 → %1")
+                  .arg(QString::fromStdString(e.linkTarget));
+    }
     // Fixed group key for EntrySortProxyModel: ".." pinned first, folders
-    // above files, regardless of the active column or sort direction.
+    // (including folder shortcuts) above files, regardless of the active
+    // column or sort direction.
     if (role == kEntryKindRole)
-        return isParentRow(idx) ? 0
-             : (e.type == EntryType::Directory ? 1 : 2);
+        return isParentRow(idx) ? 0 : (isFolderLike(e) ? 1 : 2);
     // Rows with a delete in flight: dimmed + italic (see removeEntries).
     if (!pendingRemove_.empty()) {
         if (pendingRemove_.count(pathAt(idx))) {
@@ -474,11 +506,11 @@ QVariant RemoteFsModel::data(const QModelIndex& idx, int role) const {
     if (role == kDirFirstSortRole) {
         switch (idx.column()) {
             case ColName:
-                return e.type == EntryType::Directory
+                return isFolderLike(e)
                     ? QStringLiteral("0") + QString::fromStdString(e.name)
                     : QStringLiteral("1") + QString::fromStdString(e.name);
             case ColSize:
-                return e.type == EntryType::Directory
+                return isFolderLike(e)
                     ? QVariant::fromValue<qlonglong>(-1)
                     : QVariant::fromValue<qlonglong>(
                           static_cast<qlonglong>(e.size));
@@ -505,8 +537,15 @@ QVariant RemoteFsModel::data(const QModelIndex& idx, int role) const {
         case ColName:
             return QString::fromStdString(e.name);
         case ColSize:
-            return e.type == EntryType::Directory
-                ? QString("<dir>") : humanSize(e.size);
+            if (isNavigableDir(e)) return QString("<dir>");
+            if (e.type == EntryType::Symlink) {
+                // SFTP resolved the real target size; FTP/unresolved links
+                // show "<link>" because LIST's size is just the link text.
+                if (e.linkKind == LinkTargetKind::File && e.size > 0)
+                    return humanSize(e.size);
+                return QString("<link>");
+            }
+            return humanSize(e.size);
         case ColType:
             return fileTypeText(e);
         case ColModified:
@@ -999,9 +1038,9 @@ void RemoteFsModel::workerLoop() {
             this,
             [this, gen = t.generation, dir = t.dir,
              entries = std::move(entries), hasMore, error,
-             append = !t.startAfter.empty()]() mutable {
+             append = !t.startAfter.empty(), probe = t.probe]() mutable {
                 postListing(gen, dir, std::move(entries), hasMore, append,
-                            error);
+                            error, probe);
             },
             Qt::QueuedConnection);
     }
@@ -1010,12 +1049,24 @@ void RemoteFsModel::workerLoop() {
 void RemoteFsModel::postListing(std::uint64_t generation,
                                 const std::string& dir,
                                 std::vector<Entry> entries, bool hasMore,
-                                bool append, const std::string& error) {
+                                bool append, const std::string& error,
+                                bool probe) {
     // Stale result (the user navigated again meanwhile)?
     if (generation != navGen_) return;
 
     if (!error.empty()) {
-        emit browseFailed(QString::fromStdString(error));
+        if (probe) {
+            // The symlink is not a directory (it points at a file, or is
+            // dangling). Keep the old listing and currentPath_ intact and
+            // tell the user how to fetch it instead of leaving a blank pane.
+            emit browseFailed(
+                QStringLiteral(
+                    "「%1」不是文件夹快捷方式（可能指向文件或链接已断开），"
+                    "请在右键菜单中选择「下载到本地」")
+                    .arg(QString::fromStdString(dir)));
+        } else {
+            emit browseFailed(QString::fromStdString(error));
+        }
         return;
     }
 
@@ -1023,6 +1074,9 @@ void RemoteFsModel::postListing(std::uint64_t generation,
     // refreshes replace the listing wholesale.
     const bool appending = append && !lastOfCurrentPage_.empty();
     if (!appending) {
+        // Only a *successful* probe commits the navigation. This must happen
+        // before parentPath() below computes the ".." row for the new dir.
+        if (probe) currentPath_ = dir;
         // Cursor must reflect the backend's name order (used by the next
         // fetchMore), so capture it BEFORE we sort folders first.
         lastOfCurrentPage_ = entries.empty() ? std::string()
@@ -1038,6 +1092,7 @@ void RemoteFsModel::postListing(std::uint64_t generation,
         // "deleting" markers no longer apply.
         pendingRemove_.clear();
         endResetModel();
+        emit directoryChanged(QString::fromStdString(currentPath_));
     } else {
         if (entries.empty()) {
             hasMore_ = false;

@@ -306,7 +306,18 @@ ListingPage SftpSession::list(const std::string& dir,
     char longentry[2048];
     LIBSSH2_SFTP_ATTRIBUTES attrs{};
     std::vector<Entry> all;
+    auto trimCopy = [](const std::string& s) {
+        const std::size_t a = s.find_first_not_of(" \t\r\n");
+        if (a == std::string::npos) return std::string();
+        const std::size_t b = s.find_last_not_of(" \t\r\n");
+        return s.substr(a, b - a + 1);
+    };
     for (;;) {
+        // readdir_ex fills these buffers without necessarily terminating
+        // them; reset before every call so a stale longentry never leaks
+        // into the next row's symlink target.
+        name[0] = '\0';
+        longentry[0] = '\0';
         const int n = libssh2_sftp_readdir_ex(h, name, sizeof(name),
                                               longentry, sizeof(longentry), &attrs);
         if (n == LIBSSH2_ERROR_EAGAIN) {
@@ -322,6 +333,13 @@ ListingPage SftpSession::list(const std::string& dir,
             if (LIBSSH2_SFTP_S_ISLNK(attrs.permissions)) e.type = EntryType::Symlink;
             else if (LIBSSH2_SFTP_S_ISDIR(attrs.permissions)) e.type = EntryType::Directory;
             else if (LIBSSH2_SFTP_S_ISREG(attrs.permissions)) e.type = EntryType::File;
+        }
+        if (e.type == EntryType::Symlink) {
+            // longentry is "ls -l" style: "lrwxrwxrwx ... bin -> usr/bin".
+            const std::string le(longentry);
+            const std::size_t arrow = le.find(" -> ");
+            if (arrow != std::string::npos)
+                e.linkTarget = trimCopy(le.substr(arrow + 4));
         }
         if ((attrs.flags & LIBSSH2_SFTP_ATTR_SIZE) && e.type == EntryType::File) {
             e.size = attrs.filesize;
@@ -345,6 +363,40 @@ ListingPage SftpSession::list(const std::string& dir,
     for (; i < all.size() && page.entries.size() < maxEntries; ++i) {
         page.entries.push_back(std::move(all[i]));
     }
+
+    // Resolve symlink targets so "/bin -> usr/bin" is shown (and treated)
+    // as a folder shortcut. libssh2_sftp_stat follows the link, unlike
+    // readdir which reports the link itself. Cap the extra round trips:
+    // /dev and /proc can hold thousands of links, and an unresolved link
+    // still opens fine because the UI probe-lists it on double-click.
+    constexpr std::size_t kMaxLinkStats = 128;
+    std::size_t probed = 0;
+    for (Entry& e : page.entries) {
+        if (e.type != EntryType::Symlink) continue;
+        e.linkKind = LinkTargetKind::Unknown;
+        if (probed++ >= kMaxLinkStats) continue;
+        std::string full = dir;
+        if (full.empty()) full = e.name;
+        else if (full.back() == '/') full += e.name;
+        else full += "/" + e.name;
+        LIBSSH2_SFTP_ATTRIBUTES a{};
+        int rc = 0;
+        while ((rc = libssh2_sftp_stat(impl_->sftp, full.c_str(), &a))
+               == LIBSSH2_ERROR_EAGAIN)
+            waitSocket(impl_->sock, false, 1000);
+        if (rc != 0) continue;   // dangling link / permission denied
+        if (a.flags & LIBSSH2_SFTP_ATTR_PERMISSIONS) {
+            e.linkKind = LIBSSH2_SFTP_S_ISDIR(a.permissions)
+                ? LinkTargetKind::Directory : LinkTargetKind::File;
+        }
+        if (e.linkKind == LinkTargetKind::File &&
+            (a.flags & LIBSSH2_SFTP_ATTR_SIZE))
+            e.size = a.filesize;   // real target size, not the link length
+    }
+    // A failed stat leaves libssh2's internal SFTP error set; do not let it
+    // masquerade as a listing error for later callers.
+    impl_->lastErr.clear();
+
     page.hasMore = i < all.size();
     if (page.hasMore) page.cursor = page.entries.back().name;
     return page;

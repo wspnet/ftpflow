@@ -75,9 +75,18 @@ public:
     void goUp();
     void refresh();
 
+    // Probe-navigate a symlink. Unlike enterDir() this keeps the current
+    // listing intact: only a successful listing commits the navigation, so
+    // a file symlink or a dangling link leaves the user where they were.
+    void tryEnterDir(const std::string& dir);
+
     std::string pathAt(const QModelIndex& idx) const;
     std::string nameAt(const QModelIndex& idx) const;
+    // A real directory, or a symlink whose target was resolved to a
+    // directory (SFTP). Unresolved FTP links stay false here but are still
+    // openable through tryEnterDir().
     bool isDir(const QModelIndex& idx) const;
+    bool isSymlink(const QModelIndex& idx) const;
     // True when `idx` is the synthetic ".." parent row (top of a non-root
     // listing). Such rows cannot be renamed/deleted/dragged.
     bool isParentRow(const QModelIndex& idx) const;
@@ -123,6 +132,10 @@ signals:
     void connectFailed(const QString& message);
     void browseFailed(const QString& message);
     void disconnected();
+    // Emitted after any successful listing. The path box follows it, which
+    // also covers probe navigation into a symlink (where the caller cannot
+    // know in advance whether the target is a directory).
+    void directoryChanged(const QString& path);
     // Long-running remote operations (recursive delete / move / mkdir /
     // rename) report progress so the UI can show a busy indicator instead of
     // looking frozen. `opStarted` is emitted synchronously from the calling
@@ -165,6 +178,7 @@ private:
         std::string name;              // MakeDir target / Rename new name
         std::vector<OpTarget> targets; // Remove / Rename / Move source
         std::uint64_t generation = 0;  // List staleness tag
+        bool probe = false;            // List: only commit on success (symlink)
         std::string remotePath;        // DownloadFile / UploadFile remote side
         std::string localPath;         // DownloadFile / UploadFile local side
     };
@@ -172,7 +186,7 @@ private:
     void workerLoop();
     void postListing(std::uint64_t generation, const std::string& dir,
                      std::vector<Entry> entries, bool hasMore, bool append,
-                     const std::string& error);
+                     const std::string& error, bool probe);
     void pushTask(Task t);
     std::string joinRemote(const std::string& dir, const std::string& name) const;
     std::string parentPath() const;   // remote path of the parent dir

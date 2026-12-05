@@ -216,6 +216,34 @@ QIcon iconFor(const char* cat, const std::string& ext) {
     return icon;
 }
 
+// Overlay a Windows-style shortcut badge (small light square + arrow) on a
+// base icon. Linux symlinks are otherwise indistinguishable from the real
+// folder/file they point at.
+QIcon shortcutIcon(const QIcon& base, const QString& key) {
+    {
+        QMutexLocker lock(&g_mutex);
+        auto it = g_cache.find(key);
+        if (it != g_cache.end()) return it.value();
+    }
+    QPixmap pm = base.pixmap(kIconSize, kIconSize);
+    if (pm.isNull()) return base;
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setBrush(QColor(255, 255, 255, 240));
+    p.setPen(QPen(QColor("#4a4a4a"), 0.6));
+    p.drawRoundedRect(QRectF(0.5, 8.5, 8.0, 7.0), 1.5, 1.5);
+    // A right-pointing arrow ("this row jumps somewhere else").
+    p.setPen(QPen(QColor("#1c1c1c"), 1.2, Qt::SolidLine, Qt::RoundCap));
+    p.drawLine(QPointF(1.8, 12.0), QPointF(6.2, 12.0));
+    p.drawLine(QPointF(4.4, 10.2), QPointF(6.2, 12.0));
+    p.drawLine(QPointF(4.4, 13.8), QPointF(6.2, 12.0));
+    p.end();
+    QIcon icon(pm);
+    QMutexLocker lock(&g_mutex);
+    g_cache.insert(key, icon);
+    return icon;
+}
+
 }  // namespace
 
 QIcon folderIcon() {
@@ -233,7 +261,19 @@ QIcon folderIcon() {
 
 QIcon fileIcon(const Entry& entry) {
     if (entry.type == EntryType::Directory) return folderIcon();
-    if (entry.type == EntryType::Symlink) return folderIcon();
+    if (entry.type == EntryType::Symlink) {
+        // A link to a file keeps the file's own icon; a folder link (or an
+        // unresolved FTP link such as /bin -> usr/bin) keeps the folder.
+        if (isFolderLike(entry))
+            return shortcutIcon(folderIcon(),
+                                QStringLiteral("__folder_link__"));
+        const std::string ext = lowerExt(entry.name);
+        const char* cat = categoryForKey(ext);
+        return shortcutIcon(iconFor(cat, ext),
+                            QStringLiteral("__link__:") +
+                                QString::fromLatin1(cat) + ":" +
+                                QString::fromStdString(ext));
+    }
     const std::string ext = lowerExt(entry.name);
     return iconFor(categoryForKey(ext), ext);
 }

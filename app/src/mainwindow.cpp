@@ -2,6 +2,7 @@
 #include "mainwindow.hpp"
 
 #include <QAction>
+#include <QActionGroup>
 #include <QWidgetAction>
 #include <QApplication>
 #include <QAbstractItemView>
@@ -58,6 +59,10 @@
 #include <QTabWidget>
 #include <QTableView>
 #include <QTimer>
+#include <QLocale>
+
+#include <algorithm>
+#include <iterator>
 #include <QToolButton>
 #include <QUrl>
 #include <QUuid>
@@ -446,11 +451,14 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     if (sessionLocked_)
         QTimer::singleShot(0, this, &MainWindow::onStartupUnlock);
 
-    // Default concurrency is 5 simultaneous transfers (FileZilla-style).
-    // The user's last choice is persisted in QSettings; a fresh install
-    // starts at 5. Clamp out-of-range values written by older builds.
-    int workers = QSettings().value("transfer/workers", 5).toInt();
-    if (workers < 1 || workers > 64) workers = 5;
+    // Default concurrency is 2 simultaneous transfers (FileZilla-style).
+    // Shared-hosting FTP servers cap connections per IP and throttle rapid
+    // logins / concurrent PASV data connections; 5 workers used to produce
+    // bursts of "Connection timed out" (upload) and "Transferred a partial
+    // file" (download) on such hosts. The user's last choice is persisted in
+    // QSettings; clamp out-of-range values written by older builds.
+    int workers = QSettings().value("transfer/workers", 2).toInt();
+    if (workers < 1 || workers > 64) workers = 2;
     queue_ = std::make_unique<TransferQueue>(
         static_cast<unsigned>(workers), 100);
     if (workersSpin_) {
@@ -461,16 +469,24 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
         workersSpin_->blockSignals(blocked);
     }
     queue_->setEventCallback([this](const TransferEvent& ev) {
-        // Worker thread -> UI thread.
-        QMetaObject::invokeMethod(
-            this, [this, ev] { onTransferEvent(ev); }, Qt::QueuedConnection);
+        // Worker thread -> UI thread. Buffer the event and schedule ONE
+        // drain per burst: 17,000 individual invokeMethod() calls used to
+        // saturate the event loop and made the window feel frozen.
+        {
+            std::lock_guard<std::mutex> lk(pendingEventsMu_);
+            pendingEvents_.push_back(ev);
+        }
+        armEventFlush();
     });
 
-    // One count refresh after a burst of transfer events. Counting all rows
-    // on each of 17,000 Queued events is O(n^2) and froze the window.
+    // A REPEATING timer keeps the counters genuinely live. The previous
+    // single-shot was re-armed by every event, so a continuous scan stream
+    // postponed its timeout forever -- the counts only appeared once the
+    // whole tree had been queued, which is exactly the "no feedback until
+    // everything is in the queue" symptom.
     transferCountTimer_ = new QTimer(this);
-    transferCountTimer_->setSingleShot(true);
-    transferCountTimer_->setInterval(150);
+    transferCountTimer_->setSingleShot(false);
+    transferCountTimer_->setInterval(250);
     connect(transferCountTimer_, &QTimer::timeout, this,
             &MainWindow::updateTransferTabCounts);
 
@@ -834,6 +850,9 @@ void MainWindow::buildUi() {
         return list;
     };
     queueList_ = makeBucket("列队的文件");
+    queueList_->setToolTip(
+        "等待中的任务按优先级从高到低排列，同级按加入顺序排列。\n"
+        "右键任务可设置：最高 / 高 / 中 / 低。正在传输的任务固定在顶部。");
     failedList_ = makeBucket("传输失败");
     doneList_ = makeBucket("成功的传输");
 
@@ -884,13 +903,21 @@ void MainWindow::buildUi() {
     dockBarLay->addWidget(clearAllBtn_);
     dockBarLay->addWidget(emergencyBtn_);
     dockBarLay->addStretch(1);
+    // Visible scheduling rule: the queue list is not a raw event log.
+    auto* orderLabel = new QLabel("排序: 优先级", dockBar);
+    orderLabel->setToolTip(
+        "等待任务按最高 → 高 → 中 → 低执行；同级按加入顺序。\n"
+        "右键等待中的任务可修改优先级，正在传输的任务固定在顶部。");
+    dockBarLay->addWidget(orderLabel);
     // Concurrent worker count (live: applies to the queue immediately).
     dockBarLay->addWidget(new QLabel("并发:", dockBar));
     workersSpin_ = new QSpinBox(dockBar);
     workersSpin_->setRange(1, 64);
-    workersSpin_->setValue(5);   // default; ctor applies the persisted value
+    workersSpin_->setValue(2);   // default; ctor applies the persisted value
     workersSpin_->setToolTip(
-        "同时传输的 worker 数（1-64）。调小会让多余 worker 跑完当前文件后退出。");
+        "同时传输的 worker 数（1-64）。共享主机 / 虚拟主机 FTP 建议保持 2；"
+        "并发过高会被服务器限流，导致连接超时或「传输了部分文件」失败。"
+        "调小会让多余 worker 跑完当前文件后退出。");
     dockBarLay->addWidget(workersSpin_);
     // Same-name destination policy. Applied to newly enqueued transfers.
     dockBarLay->addWidget(new QLabel("同名文件:", dockBar));
@@ -1040,6 +1067,25 @@ void MainWindow::buildUi() {
 
     statusLabel_ = new QLabel(this);
     statusBar()->addWidget(statusLabel_, 1);
+
+    // Always-visible live transfer summary. Kept as its own widget because
+    // refreshStatusBar() rewrites statusLabel_ on every directory change.
+    transferStatLabel_ = new QLabel(this);
+    transferStatLabel_->setObjectName("transferStatLabel");
+    transferStatLabel_->setVisible(false);
+    // Permanent (right-side) widgets are never squeezed by the long
+    // statusLabel_ and are never covered by a temporary showMessage().
+    statusBar()->addPermanentWidget(transferStatLabel_);
+    queueProgress_ = new QProgressBar(this);
+    queueProgress_->setObjectName("queueProgressBar");
+    queueProgress_->setRange(0, 100);
+    queueProgress_->setValue(0);
+    queueProgress_->setTextVisible(false);
+    queueProgress_->setFixedWidth(90);
+    queueProgress_->setFixedHeight(12);
+    queueProgress_->setToolTip(QStringLiteral("本批传输的整体完成度"));
+    queueProgress_->setVisible(false);
+    statusBar()->addPermanentWidget(queueProgress_);
 
     const auto st = protocolEngineStatus();
     statusLabel_->setText(QString("engines: ftp=%1 ssh=%2 zstd=%3 "
@@ -1251,7 +1297,13 @@ MainWindow::RemoteTab* MainWindow::addRemoteTab() {
             const QModelIndex& i) {
         if (!i.isValid() || !tab->model->isConnected()) return;
         const QModelIndex src = tab->proxy->mapToSource(i);
-        if (tab->model->isDir(src)) {
+        if (tab->model->isSymlink(src)) {
+            // Linux root entries such as /bin -> usr/bin are symlinks, not
+            // Directory rows. Probe-list them: a folder link opens normally,
+            // a file link (or a dangling link) leaves the view in place with
+            // a clear message instead of a blank pane.
+            tab->model->tryEnterDir(tab->model->pathAt(src));
+        } else if (tab->model->isDir(src)) {
             tab->model->enterDir(tab->model->pathAt(src));
             tab->pathEdit->setText(
                 QString::fromStdString(tab->model->currentPath()));
@@ -1311,6 +1363,8 @@ MainWindow::RemoteTab* MainWindow::addRemoteTab() {
     });
     connect(tab->model, &RemoteFsModel::browseFailed, this,
             [this](const QString& msg) { statusBar()->showMessage(msg, 8000); });
+    connect(tab->model, &RemoteFsModel::directoryChanged, this,
+            [this, tab](const QString& p) { tab->pathEdit->setText(p); });
     connect(tab->model, &RemoteFsModel::opStarted, this,
             [this](const QString& msg) { beginRemoteOp(msg); });
     connect(tab->model, &RemoteFsModel::opProgress, this,
@@ -2780,13 +2834,15 @@ void MainWindow::enqueueRemoteToLocal(const QStringList& remotePaths) {
     transferDock_->show();
 }
 
-// Folder transfers scan the whole tree before the first file can be queued.
-// Remote walks (FTP/SFTP LIST round-trips per directory) can take minutes on
-// big trees, so they run on a worker thread; completion lands back on the UI
-// thread via a queued call. Lifetime: treeWorkers_ (and its blocking future
-// destructors) is torn down before queue_ in ~MainWindow, so the task body
-// always sees a live queue_, and queued callbacks targeting `this` are
-// dropped automatically once the QObject is destroyed.
+// Folder transfers STREAM into the queue: enqueueTree() hands the first
+// files to the workers while the tree is still being scanned, so a big
+// remote directory (one LIST round-trip per subfolder) no longer leaves the
+// queue idle for minutes. The walk itself still runs on a worker thread;
+// completion lands back on the UI thread via a queued call. Lifetime:
+// treeWorkers_ (and its blocking future destructors) is torn down before
+// queue_ in ~MainWindow, so the task body always sees a live queue_, and
+// queued callbacks targeting `this` are dropped automatically once the
+// QObject is destroyed.
 void MainWindow::enqueueTreeAsync(TransferRequest req, const QString& verb) {
     // Drop finished futures so the vector cannot grow without bound.
     for (auto it = treeWorkers_.begin(); it != treeWorkers_.end();) {
@@ -2797,22 +2853,52 @@ void MainWindow::enqueueTreeAsync(TransferRequest req, const QString& verb) {
             ++it;
     }
 
-    statusBar()->showMessage(verb + "：正在扫描目录...", 0);
+    // Feedback BEFORE the first LIST / FindFirstFile even runs: open the
+    // queue panel on the "queued" bucket and start the live counters. The
+    // user should never have to guess whether the transfer has started.
+    if (transferDock_ && !transferDock_->isVisible()) transferDock_->show();
+    if (transferTabs_) transferTabs_->setCurrentIndex(0);
+    if (activeScans_ == 0) {
+        scanFound_.store(0, std::memory_order_relaxed);
+        scanVerb_ = verb;
+    }
+    ++activeScans_;
+    statusBar()->showMessage(
+        verb + "：正在扫描并加入队列（先加入的文件已开始传输）...", 0);
+    updateTransferTabCounts();
+    if (transferCountTimer_) transferCountTimer_->start();
+
     auto abortFlag = std::make_shared<std::atomic<bool>>(false);
     req.enqueueAbort = abortFlag;
     treeAbortFlags_.push_back(abortFlag);
     const quint64 epoch = queueStopEpoch_;
+    // enqueueTree reports its running total after every micro-batch. Since
+    // the callback may run for several concurrent scans, convert it to a
+    // delta and add it to one shared atomic (no Qt call from the scan
+    // thread, so even a fast local walk costs nothing on the UI thread).
+    auto reported = std::make_shared<std::atomic<qint64>>(0);
     treeWorkers_.push_back(std::async(
         std::launch::async,
-        [this, req = std::move(req), verb, abortFlag, epoch]() mutable {
+        [this, req = std::move(req), verb, abortFlag, epoch,
+         reported]() mutable {
             std::string err;
-            const auto ids = queue_->enqueueTree(req, &err);
+            const auto ids = queue_->enqueueTree(req, &err,
+                [this, reported](std::size_t soFar) {
+                    const qint64 cur = static_cast<qint64>(soFar);
+                    const qint64 prev = reported->exchange(cur);
+                    if (cur > prev)
+                        scanFound_.fetch_add(cur - prev,
+                            std::memory_order_relaxed);
+                });
             const int n = static_cast<int>(ids.size());
             QMetaObject::invokeMethod(
                 this,
                 [this, err, n, verb, abortFlag, epoch] {
+                    if (activeScans_ > 0) --activeScans_;
+                    if (activeScans_ == 0) scanVerb_.clear();
                     if (epoch != queueStopEpoch_ || abortFlag->load()) {
                         appendLog(verb + QStringLiteral("：已取消（紧急停止）"));
+                        updateTransferTabCounts();
                         return;
                     }
                     if (!err.empty()) {
@@ -2821,11 +2907,13 @@ void MainWindow::enqueueTreeAsync(TransferRequest req, const QString& verb) {
                         statusBar()->showMessage(msg, 8000);
                         appendLog(msg);
                     } else {
-                        const QString msg = QString("%1完成：已加入 %2 个文件")
-                                                .arg(verb).arg(n);
+                        const QString msg =
+                            QString("%1：扫描完成，共加入 %2 个文件")
+                                .arg(verb).arg(n);
                         statusBar()->showMessage(msg, 5000);
                         appendLog(msg);
                     }
+                    updateTransferTabCounts();
                 },
                 Qt::QueuedConnection);
         }));
@@ -2835,28 +2923,38 @@ bool MainWindow::askFolderArchive(const QString& folderPath) {
     // Estimate the folder's total size + file count. For a local folder we
     // walk the tree directly; a remote path string (downloads) has no cheap
     // size, so we can't auto-skip and simply prompt.
-    std::uint64_t totalBytes = 0;
-    std::size_t fileCount = 0;
-    bool sizeKnown = false;
-    const std::string p = folderPath.toStdString();
-    std::vector<TreeEntry> entries;
-    std::string walkErr;
-    if (walkLocalTree(p, entries, &walkErr)) {
-        sizeKnown = true;
-        for (const TreeEntry& e : entries) {
-            if (e.isDir) continue;
-            totalBytes += e.size;
-            ++fileCount;
-        }
-    }
-
-    // Small folders (or unknown size, e.g. remote) go straight through when
-    // we know they're tiny; a genuinely tiny folder never prompts.
     constexpr std::uint64_t kMinBytes = 8ULL * 1024 * 1024;   // 8 MiB
     constexpr std::size_t kMinFiles = 8;
-    if (sizeKnown && (totalBytes < kMinBytes || fileCount < kMinFiles)) {
-        return false;   // too small to bother compressing
-    }
+    constexpr std::size_t kProbeLimit = 5000;
+    std::uint64_t totalBytes = 0;
+    std::size_t fileCount = 0;
+    const std::string p = folderPath.toStdString();
+    std::string walkErr;
+
+    // Streaming probe with early exit. The old code materialised the ENTIRE
+    // local tree (vector + sort) on the UI thread merely to decide whether
+    // to show this dialog -- a big folder froze the window before the
+    // transfer could even begin. Now we stop as soon as both "worth
+    // compressing" thresholds are met, or after a bounded number of entries.
+    // A remote path (downloads) is not a local directory, so the walk fails
+    // and we still prompt, exactly as the old code did with sizeKnown=false.
+    bool bigEnough = false;
+    std::size_t seen = 0;
+    TreeWalkSink probe = [&](const TreeEntry& e) -> bool {
+        if (e.isDir) return true;
+        ++seen;
+        totalBytes += e.size;
+        ++fileCount;
+        if (totalBytes >= kMinBytes && fileCount >= kMinFiles) {
+            bigEnough = true;
+            return false;
+        }
+        return seen < kProbeLimit;
+    };
+    const bool walkOk = walkLocalTree(p, probe, &walkErr);
+    // Small local folder -> skip the prompt; failed walk (unknown size) ->
+    // prompt. Same decision as the old full walk, without the freeze.
+    if (walkOk && !bigEnough) return false;
 
     const QString prompt =
         folderPath.size() > 0 && p.find('/') == std::string::npos
@@ -2871,6 +2969,63 @@ bool MainWindow::askFolderArchive(const QString& folderPath) {
         prompt,
         QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes);
     return btn == QMessageBox::Yes;
+}
+
+void MainWindow::armEventFlush() {
+    // exchange(true) => at most one drain lambda is queued at a time, no
+    // matter how many worker threads emit events simultaneously.
+    if (eventFlushArmed_.exchange(true, std::memory_order_acq_rel)) return;
+    QMetaObject::invokeMethod(
+        this, [this] { flushPendingEvents(); }, Qt::QueuedConnection);
+}
+
+void MainWindow::flushPendingEvents() {
+    eventFlushArmed_.store(false, std::memory_order_release);
+    std::vector<TransferEvent> batch;
+    {
+        std::lock_guard<std::mutex> lk(pendingEventsMu_);
+        batch.swap(pendingEvents_);
+    }
+    if (batch.empty()) return;
+
+    // Bound how many NEW rows one event-loop turn may create. Everything
+    // from the first deferred event onwards is kept together, so a job's
+    // Queued event can never be processed after its Started/Finished (which
+    // would silently drop the row). Running-job progress is never deferred:
+    // only brand-new Queued rows count against the cap.
+    constexpr std::size_t kMaxNewRowsPerTurn = 300;
+    std::size_t newRows = 0;
+    std::size_t done = 0;
+    for (QListWidget* list : {queueList_, failedList_, doneList_})
+        list->setUpdatesEnabled(false);
+    for (; done < batch.size(); ++done) {
+        const TransferEvent& ev = batch[done];
+        if (ev.kind == TransferEvent::Kind::Queued &&
+            transferItems_.find(ev.jobId) == transferItems_.end() &&
+            ++newRows > kMaxNewRowsPerTurn) break;
+        onTransferEvent(ev);
+    }
+    for (QListWidget* list : {queueList_, failedList_, doneList_}) {
+        list->setUpdatesEnabled(true);
+        list->update();
+    }
+
+    if (done < batch.size()) {
+        // Put the unprocessed tail back IN FRONT of any events that arrived
+        // while we were draining (they happened later, so they stay behind).
+        std::lock_guard<std::mutex> lk(pendingEventsMu_);
+        pendingEvents_.insert(pendingEvents_.begin(),
+            std::make_move_iterator(batch.begin() +
+                                    static_cast<std::ptrdiff_t>(done)),
+            std::make_move_iterator(batch.end()));
+    }
+    bool more = false;
+    {
+        std::lock_guard<std::mutex> lk(pendingEventsMu_);
+        more = !pendingEvents_.empty();
+    }
+    // If no drain is currently queued, schedule the next turn immediately.
+    if (more) armEventFlush();
 }
 
 void MainWindow::onTransferEvent(const TransferEvent& ev) {
@@ -2889,6 +3044,7 @@ void MainWindow::onTransferEvent(const TransferEvent& ev) {
         ui.direction = ev.direction == TransferDirection::Upload ? "上传"
                                                                  : "下载";
         ui.mode = ev.mode;
+        ui.priority = ev.priority;
         // FileZilla-style: keep the complete source path and the destination
         // so a row is self-explanatory at a glance.
         const bool upload = ev.direction == TransferDirection::Upload;
@@ -2899,6 +3055,15 @@ void MainWindow::onTransferEvent(const TransferEvent& ev) {
         ui.name = baseNameOf(ui.fullPath);
         jobUi_[ev.jobId] = ui;
     }
+
+    // Transient status from the core (e.g. an FTP timeout being retried).
+    // Show it on the running row so the user never stares at a silent,
+    // apparently frozen transfer.
+    if (!ev.note.empty())
+        jobUi_[ev.jobId].retryNote = QString::fromStdString(ev.note);
+    else if (ev.kind == TransferEvent::Kind::Started ||
+             ev.kind == TransferEvent::Kind::Finished)
+        jobUi_[ev.jobId].retryNote.clear();
 
     // Message-log transcript: only record failures. Successful transfers
     // (queued / started / done / canceled / skipped) no longer spam the log.
@@ -2920,10 +3085,20 @@ void MainWindow::onTransferEvent(const TransferEvent& ev) {
     // may have re-created it).
     refreshTransferItem(ev.jobId, &ev);
     placeTransferItem(ev.jobId, it->second);
+    // PriorityChanged is acknowledged by the UI action that initiated it;
+    // that action reorders the whole selection once after all core calls.
     refreshTransferItem(ev.jobId, nullptr);
-    // Coalesced: one relabel after the burst instead of a full scan per row.
-    if (transferCountTimer_) transferCountTimer_->start();
-    else updateTransferTabCounts();
+    // Coalesced counters, but never starved. A repeating timer is only
+    // started when idle; the first event of a burst refreshes immediately so
+    // the first queued files are visible in the counts without any wait.
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    if (!transferCountTimer_) {
+        updateTransferTabCounts();
+    } else {
+        if (!transferCountTimer_->isActive()) transferCountTimer_->start();
+        // Immediate first refresh of a burst, then at most once per 250 ms.
+        if (nowMs - lastStatsRefreshMs_ >= 250) updateTransferTabCounts();
+    }
 
     // A finished upload may have changed the remote directory. Refresh is
     // throttled to the bare minimum:
@@ -2957,7 +3132,10 @@ void MainWindow::onTransferEvent(const TransferEvent& ev) {
 
         // Auto-hide the dock when every task has finished successfully and
         // nothing is still queued or running. Failed/canceled tasks keep the
-        // panel open so the user can inspect them.
+        // panel open so the user can inspect them. A folder scan that is
+        // still streaming files in must NOT hide the panel (or declare the
+        // batch complete) just because the queue drained between batches.
+        if (activeScans_ > 0) return;
         if (queue_->pending() == 0) {
             // The whole queue just drained. Whatever the per-file directory
             // matching above decided, the remote listing is now stale if any
@@ -2996,6 +3174,11 @@ void MainWindow::refreshTransferItem(std::uint64_t jobId,
     if (ev) {
         // Progress carries the effective mode and completion.
         ui.mode = ev->mode;
+        if (ev->kind == TransferEvent::Kind::Queued ||
+            ev->kind == TransferEvent::Kind::Started ||
+            ev->kind == TransferEvent::Kind::PriorityChanged) {
+            ui.priority = ev->priority;
+        }
         ui.pct = ev->progress.bytesTotal > 0
             ? 100.0 * (double)ev->progress.bytesMoved /
                   (double)ev->progress.bytesTotal
@@ -3042,6 +3225,8 @@ void MainWindow::refreshTransferItem(std::uint64_t jobId,
     const QString dest = dstDir.isEmpty() ? ui.targetPath : dstDir;
     const QString modeStr = ui.mode == TransferMode::Compress
         ? "压缩" : ui.mode == TransferMode::Ftz1 ? "FTZ" : "直传";
+    const QString priorityStr = QString("优先级 %1").arg(
+        QString::fromUtf8(transferPriorityName(ui.priority)));
 
     QString line1 = QString("%1 %2").arg(arrow).arg(srcShow);
     // A job is shown as paused when its own flag is set OR the whole queue
@@ -3051,15 +3236,17 @@ void MainWindow::refreshTransferItem(std::uint64_t jobId,
     QString line2;
     if (ui.state == TransferState::Queued) {
         line2 = effectivePaused
-            ? QString("目标 %1 · %2 · 排队中（已暂停）").arg(dest).arg(modeStr)
-            : QString("目标 %1 · %2 · 排队中").arg(dest).arg(modeStr);
+            ? QString("目标 %1 · %2 · %3 · 排队中（已暂停）")
+                  .arg(dest).arg(modeStr).arg(priorityStr)
+            : QString("目标 %1 · %2 · %3 · 排队中")
+                  .arg(dest).arg(modeStr).arg(priorityStr);
     } else if (ui.state == TransferState::Running) {
         if (effectivePaused) {
-            line2 = QString("目标 %1 · %2 · 已暂停 (%3%)")
-                        .arg(dest).arg(modeStr).arg(ui.pct, 0, 'f', 1);
+            line2 = QString("目标 %1 · %2 · %3 · 已暂停 (%4%)")
+                .arg(dest).arg(modeStr).arg(priorityStr).arg(ui.pct, 0, 'f', 1);
         } else {
-            line2 = QString("目标 %1 · %2 · %3%")
-                        .arg(dest).arg(modeStr).arg(ui.pct, 0, 'f', 1);
+            line2 = QString("目标 %1 · %2 · %3 · %4%")
+                .arg(dest).arg(modeStr).arg(priorityStr).arg(ui.pct, 0, 'f', 1);
             if (ev && (ev->kind == TransferEvent::Kind::Progress ||
                        ev->kind == TransferEvent::Kind::Finished)) {
                 const QString spd = humanSpeed(ev->progress.speedBytesPerSec);
@@ -3080,6 +3267,8 @@ void MainWindow::refreshTransferItem(std::uint64_t jobId,
     } else if (ui.state == TransferState::Canceled) {
         line2 = QString("目标 %1 · 已取消").arg(dest);
     }
+    if (ui.state == TransferState::Running && !ui.retryNote.isEmpty())
+        line2 += " · " + ui.retryNote;
 
     // If the row carries our custom widget, update it; otherwise fall back to
     // a single-line item text (should not happen after placement).
@@ -3138,7 +3327,44 @@ QListWidget* MainWindow::placeTransferItem(std::uint64_t jobId,
     if (!target) return nullptr;
 
     QListWidget* current = item->listWidget();
-    if (current != target) {
+    if (target == queueList_) {
+        // The queue is a live schedule, not a plain event log. Insert new
+        // waiting rows directly into their priority position and pin newly
+        // started rows to the Running prefix. insertItem(item) moves an
+        // existing item without takeItem(), which would drop its row widget.
+        int row = 0;
+        if (uiIt->second.state == TransferState::Running) {
+            while (row < target->count()) {
+                auto other = jobUi_.find((std::uint64_t)
+                    target->item(row)->data(Qt::UserRole).toULongLong());
+                if (other == jobUi_.end() ||
+                    other->second.state != TransferState::Running)
+                    break;
+                ++row;
+            }
+        } else {
+            const int wantedRank =
+                transferPriorityRank(uiIt->second.priority);
+            while (row < target->count()) {
+                auto other = jobUi_.find((std::uint64_t)
+                    target->item(row)->data(Qt::UserRole).toULongLong());
+                if (other == jobUi_.end()) break;
+                if (other->second.state == TransferState::Running) {
+                    ++row;
+                    continue;
+                }
+                const int otherRank =
+                    transferPriorityRank(other->second.priority);
+                if (otherRank < wantedRank ||
+                    (otherRank == wantedRank &&
+                     other->second.jobId > uiIt->second.jobId))
+                    break;
+                ++row;
+            }
+        }
+        if (!current || current->row(item) != row)
+            target->insertItem(row, item);
+    } else if (current != target) {
         // Re-home the row. takeItem() drops the item widget (progress bar),
         // so re-attach a fresh one after the move.
         if (current) current->takeItem(current->row(item));
@@ -3160,6 +3386,93 @@ QListWidget* MainWindow::placeTransferItem(std::uint64_t jobId,
     return target;
 }
 
+namespace {
+// Defined in the transfer-dock helpers below; the priority action lives
+// above that block alongside the row-ordering code.
+std::vector<std::uint64_t> selectedJobIds(QListWidget* list);
+}
+
+void MainWindow::sortQueuedTransferRows() {
+    if (!queueList_) return;
+    std::vector<QListWidgetItem*> items;
+    items.reserve(static_cast<std::size_t>(queueList_->count()));
+    for (int i = 0; i < queueList_->count(); ++i)
+        items.push_back(queueList_->item(i));
+
+    std::stable_sort(items.begin(), items.end(),
+        [this](const QListWidgetItem* a, const QListWidgetItem* b) {
+            const auto ai = jobUi_.find((std::uint64_t)
+                a->data(Qt::UserRole).toULongLong());
+            const auto bi = jobUi_.find((std::uint64_t)
+                b->data(Qt::UserRole).toULongLong());
+            if (ai == jobUi_.end() || bi == jobUi_.end()) return false;
+            const bool ar = ai->second.state == TransferState::Running;
+            const bool br = bi->second.state == TransferState::Running;
+            if (ar != br) return ar;   // running prefix, stable start order
+            if (ar && br) return false;
+            const int ap = transferPriorityRank(ai->second.priority);
+            const int bp = transferPriorityRank(bi->second.priority);
+            if (ap != bp) return ap > bp;
+            return ai->second.jobId < bi->second.jobId;
+        });
+
+    for (int i = 0; i < static_cast<int>(items.size()); ++i) {
+        if (queueList_->item(i) != items[static_cast<std::size_t>(i)])
+            queueList_->insertItem(i, items[static_cast<std::size_t>(i)]);
+    }
+
+    // insertItem() normally carries the item widget along. Defensively
+    // recreate any widget Qt dropped during a move, then refresh its text.
+    for (QListWidgetItem* item : items) {
+        if (queueList_->itemWidget(item)) continue;
+        const auto ui = jobUi_.find((std::uint64_t)
+            item->data(Qt::UserRole).toULongLong());
+        if (ui == jobUi_.end()) continue;
+        if (ui->second.state == TransferState::Running ||
+            queueList_->count() <= kMaxRichTransferRows) {
+            placeTransferItem(ui->first, item);
+            refreshTransferItem(ui->first, nullptr);
+        }
+    }
+}
+
+void MainWindow::setSelectedTransferPriority(TransferPriority priority) {
+    QListWidget* list = currentTransferList();
+    if (!list) return;
+    const auto ids = selectedJobIds(list);
+    if (ids.empty()) {
+        statusBar()->showMessage("请先选中要设置优先级的传输任务", 4000);
+        return;
+    }
+
+    int changed = 0;
+    for (std::uint64_t id : ids) {
+        auto it = jobUi_.find(id);
+        if (it == jobUi_.end() ||
+            it->second.state != TransferState::Queued)
+            continue;
+        if (!queue_->setPriority(id, priority)) continue;
+        it->second.priority = priority;
+        ++changed;
+    }
+    if (changed == 0) {
+        statusBar()->showMessage("只有等待中的任务可以设置优先级", 4000);
+        return;
+    }
+
+    sortQueuedTransferRows();
+    for (std::uint64_t id : ids) {
+        auto it = jobUi_.find(id);
+        if (it != jobUi_.end() &&
+            it->second.state == TransferState::Queued)
+            refreshTransferItem(id, nullptr);
+    }
+    statusBar()->showMessage(
+        QString("已将 %1 个等待任务的优先级设为「%2」")
+            .arg(changed).arg(QString::fromUtf8(transferPriorityName(priority))),
+        4000);
+}
+
 // ---- transfer dock interactions -----------------------------------------
 
 namespace {
@@ -3179,21 +3492,74 @@ QListWidget* MainWindow::currentTransferList() {
 }
 
 void MainWindow::updateTransferTabCounts() {
-    int queued = 0, failed = 0, done = 0;
+    lastStatsRefreshMs_ = QDateTime::currentMSecsSinceEpoch();
+    int waiting = 0, running = 0, failed = 0, done = 0;
     for (const auto& [id, ui] : jobUi_) {
         (void)id;
         switch (ui.state) {
-            case TransferState::Queued:
-            case TransferState::Running: ++queued; break;
+            case TransferState::Queued: ++waiting; break;
+            case TransferState::Running: ++running; break;
             case TransferState::Failed:
             case TransferState::Canceled: ++failed; break;
             case TransferState::Done:
             case TransferState::Skipped: ++done; break;
         }
     }
-    transferTabs_->setTabText(0, QString("列队的文件 (%1)").arg(queued));
+    if (!transferTabs_) return;
+    transferTabs_->setTabText(
+        0, QString("列队的文件 (%1)").arg(waiting + running));
     transferTabs_->setTabText(1, QString("传输失败 (%1)").arg(failed));
     transferTabs_->setTabText(2, QString("成功的传输 (%1)").arg(done));
+
+    if (!transferStatLabel_ || !queueProgress_) return;
+    const int total = waiting + running + failed + done;
+    const bool scanning = activeScans_ > 0;
+    const bool live = scanning || waiting > 0 || running > 0;
+    if (!scanning && total == 0) {
+        transferStatLabel_->hide();
+        queueProgress_->hide();
+    } else {
+        const QLocale loc;
+        auto n = [&loc](int v) { return loc.toString((qlonglong)v); };
+        const qint64 found = scanFound_.load(std::memory_order_relaxed);
+        QString text;
+        if (scanning) {
+            text = QStringLiteral(
+                       "%1｜扫描中 已加入 %2 个 · 待传 %3 · 传输中 "
+                       "%4 · 完成 %5 · 失败 %6")
+                       .arg(scanVerb_.isEmpty() ? QStringLiteral("文件夹传输")
+                                                : scanVerb_)
+                       .arg(loc.toString(found))
+                       .arg(n(waiting)).arg(n(running)).arg(n(done))
+                       .arg(n(failed));
+        } else {
+            text = QStringLiteral(
+                       "队列 %1 个 · 传输中 %2 · 完成 %3 · 失败 %4 · 共 %5 个")
+                       .arg(n(waiting)).arg(n(running)).arg(n(done))
+                       .arg(n(failed)).arg(n(total));
+        }
+        transferStatLabel_->setText(text);
+        transferStatLabel_->setToolTip(
+            QStringLiteral("待传/传输中/完成/失败均为实时统计；"
+                           "扫描过程中文件会持续加入队列，先加入的先传输。"));
+        transferStatLabel_->show();
+
+        // Overall completion. While scanning, the denominator grows as new
+        // files are discovered, so the bar moves in step with the batch.
+        const int denom = scanning
+            ? (int)std::max<qint64>(found, total) : total;
+        const int pct = denom > 0
+            ? (int)std::min<qint64>(100, 100LL * done / denom) : 0;
+        queueProgress_->setValue(pct);
+        queueProgress_->setToolTip(
+            QStringLiteral("本批已完成 %1 / %2 个文件 (%3%)")
+                .arg(n(done)).arg(n(denom)).arg(n(pct)));
+        queueProgress_->show();
+    }
+    // Nothing is transferring and no scan is running: stop the repeating
+    // timer so an idle window does no work. The next event restarts it.
+    if (!live && transferCountTimer_ && transferCountTimer_->isActive())
+        transferCountTimer_->stop();
 }
 
 void MainWindow::appendLog(const QString& line) {
@@ -3759,6 +4125,12 @@ void MainWindow::onTransferContextMenu(const QPoint& pos) {
     if (!list) return;
     const QModelIndex idx = list->indexAt(pos);
     if (!idx.isValid()) return;
+    // Right-clicking an unselected row makes that row the target, matching
+    // FileZilla/Explorer behaviour instead of acting on a stale selection.
+    if (!list->selectionModel()->isSelected(idx)) {
+        list->clearSelection();
+        list->setCurrentIndex(idx);
+    }
 
     QMenu menu(this);
     // Requeue makes sense only for rows that have reached a terminal state
@@ -3786,6 +4158,16 @@ void MainWindow::onTransferContextMenu(const QPoint& pos) {
         }
         return false;
     }();
+    const bool hasQueued = [&]() {
+        const auto ids = selectedJobIds(list);
+        for (std::uint64_t id : ids) {
+            auto it = jobUi_.find(id);
+            if (it != jobUi_.end() &&
+                it->second.state == TransferState::Queued)
+                return true;
+        }
+        return false;
+    }();
 
     // FileZilla: the "process queue" entry toggles the whole queue.
     QAction* procAction = menu.addAction(
@@ -3799,6 +4181,44 @@ void MainWindow::onTransferContextMenu(const QPoint& pos) {
         retryAllAction = menu.addAction("重置并重新加入全部");
     QAction* cancelAction = nullptr;
     if (hasActive) cancelAction = menu.addAction("取消");
+
+    QMenu* priorityMenu = nullptr;
+    QActionGroup priorityGroup(this);
+    if (hasQueued) {
+        priorityMenu = menu.addMenu("优先级");
+        priorityMenu->setToolTip(
+            "优先级越高越先传输；同级按加入顺序排列。\n"
+            "正在传输的任务不会改变当前顺序。");
+        bool samePriority = true;
+        TransferPriority common = TransferPriority::Medium;
+        bool haveCommon = false;
+        for (std::uint64_t id : selectedJobIds(list)) {
+            auto it = jobUi_.find(id);
+            if (it == jobUi_.end() ||
+                it->second.state != TransferState::Queued)
+                continue;
+            if (!haveCommon) {
+                common = it->second.priority;
+                haveCommon = true;
+            } else if (common != it->second.priority) {
+                samePriority = false;
+            }
+        }
+        const TransferPriority choices[] = {
+            TransferPriority::Highest, TransferPriority::High,
+            TransferPriority::Medium, TransferPriority::Low,
+        };
+        for (TransferPriority p : choices) {
+            QAction* action = priorityMenu->addAction(
+                QString::fromUtf8(transferPriorityName(p)));
+            action->setCheckable(true);
+            action->setData(static_cast<int>(p));
+            priorityGroup.addAction(action);
+            if (samePriority && haveCommon && common == p)
+                action->setChecked(true);
+        }
+    }
+
     menu.addSeparator();
     QAction* removeAction = menu.addAction("移除选中");
     QAction* clearAction = menu.addAction("清空全部");
@@ -3810,6 +4230,9 @@ void MainWindow::onTransferContextMenu(const QPoint& pos) {
     else if (chosen == retryAction) onRetrySelected();
     else if (chosen == retryAllAction) onRetryAllFailed();
     else if (chosen == cancelAction) onCancelSelected();
+    else if (priorityMenu && priorityMenu->actions().contains(chosen))
+        setSelectedTransferPriority(
+            static_cast<TransferPriority>(chosen->data().toInt()));
     else if (chosen == removeAction) onRemoveSelected();
     else if (chosen == clearAction) onClearAll();
     else if (chosen == stopAction) onEmergencyStop();

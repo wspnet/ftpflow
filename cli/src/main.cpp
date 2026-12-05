@@ -861,10 +861,11 @@ int cmdQueue(const std::vector<std::string>& a) {
     }
 
     queue.setEventCallback([](const ftpflow::TransferEvent& e) {
-        const char* kind = e.kind == ftpflow::TransferEvent::Kind::Started   ? "start"
-                          : e.kind == ftpflow::TransferEvent::Kind::Progress ? "prog "
-                          : e.kind == ftpflow::TransferEvent::Kind::Queued   ? "queue"
-                                                                             : "done ";
+        const char* kind = e.kind == ftpflow::TransferEvent::Kind::Started          ? "start"
+                          : e.kind == ftpflow::TransferEvent::Kind::Progress        ? "prog "
+                          : e.kind == ftpflow::TransferEvent::Kind::Queued          ? "queue"
+                          : e.kind == ftpflow::TransferEvent::Kind::PriorityChanged ? "prio "
+                                                                                    : "done ";
         const char* st = e.state == ftpflow::TransferState::Done    ? "done    "
                         : e.state == ftpflow::TransferState::Failed  ? "failed  "
                         : e.state == ftpflow::TransferState::Canceled ? "canceled"

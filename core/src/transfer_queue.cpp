@@ -6,8 +6,10 @@
 #endif
 #include <windows.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <exception>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -21,6 +23,28 @@
 
 namespace ftpflow {
 
+const char* transferPriorityName(TransferPriority priority) {
+    switch (priority) {
+        case TransferPriority::Highest: return "最高";
+        case TransferPriority::High: return "高";
+        case TransferPriority::Medium: return "中";
+        case TransferPriority::Low: return "低";
+    }
+    return "中";
+}
+
+int transferPriorityRank(TransferPriority priority) {
+    // Keep the ordering explicit rather than relying on the enum's
+    // underlying values; Highest must sort before High before Medium/Low.
+    switch (priority) {
+        case TransferPriority::Highest: return 4;
+        case TransferPriority::High: return 3;
+        case TransferPriority::Medium: return 2;
+        case TransferPriority::Low: return 1;
+    }
+    return 2;
+}
+
 namespace {
 
 // UTF-8 -> wide (Win32 boundary; same policy as vfs_local).
@@ -33,42 +57,151 @@ std::wstring toWide(const std::string& s) {
     return w;
 }
 
-// mkdir -p for the local parent chain of a '/'-separated path. Creates
-// every missing prefix; "already exists" is not an error. NOTE: the
-// loop includes the FINAL slash (index == last) -- that prefix is the
-// file's direct parent directory.
+// Defined in the directory-archive section below (same unnamed namespace,
+// just a later block). One-shot remote capability probe, cached per host
+// for the process lifetime. Declared here so runJob() can downgrade a
+// Compress verdict before emitting Started.
+bool remoteHasZstd(const SshEndpoint& ep,
+                   const std::vector<std::string>& trusted,
+                   HostKeyPolicy hkPolicy);
+
+// mkdir -p for the LOCAL PARENT of a file path. Both '/' and '\\' are
+// accepted: TransferRequest mixes Qt-style ('/') and Win32-style ('\\')
+// paths, and a pure-Win32 path used to make find_last_of('/') return npos.
+// With npos, the old `i <= last` loop was effectively unbounded and indexed
+// past the string (UB, and substr() throwing out_of_range out of a worker
+// thread -> std::terminate -> the whole GUI disappears).
+//
+// The FINAL path component is the file itself and must NEVER be created as
+// a directory: creating it is exactly how a downloaded "xxx.conf" turns
+// into a folder named "xxx.conf".
 void ensureLocalParentDir(const std::string& localPath) {
-    const std::size_t last = localPath.find_last_of('/');
-    for (std::size_t i = 1; i <= last; ++i) {
-        if (localPath[i] != '/') continue;
+    const std::size_t last = localPath.find_last_of("/\\");
+    if (last == std::string::npos || last == 0) return;  // no parent to build
+    // Create every prefix ending at a separator BEFORE the final one.
+    for (std::size_t i = 1; i < last; ++i) {
+        if (localPath[i] != '/' && localPath[i] != '\\') continue;
         const std::string seg = localPath.substr(0, i);
         if (seg.size() < 2 || seg.back() == ':') continue;
         CreateDirectoryW(toWide(seg).c_str(), nullptr);
     }
+    // The direct parent itself (may contain mixed separators).
+    CreateDirectoryW(toWide(localPath.substr(0, last)).c_str(), nullptr);
 }
 
-// mkdir -p over the remote parent chain (FTP flavor). Attempts MKD on
-// every prefix and ignores failures: existing dirs, drive roots, and
-// permission errors all collapse to "still fine to try the transfer".
-void ensureRemoteDirFtp(FtpSession& ftp, const std::string& remotePath) {
+// True when the destination already exists AND is a directory. _wfopen()
+// with "wb" cannot open a directory, so a same-named folder must be
+// rejected with a clear message instead of an opaque "cannot open local".
+bool localPathIsDirectory(const std::string& utf8Path) {
+    if (utf8Path.empty()) return false;
+    const DWORD attrs = GetFileAttributesW(toWide(utf8Path).c_str());
+    return attrs != INVALID_FILE_ATTRIBUTES &&
+           (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+}
+
+using RemoteDirSet = std::unordered_set<std::string>;
+
+// Scope key so two different sites in the same queue never share a "this
+// directory already exists" result.
+std::string remoteDirScope(const TransferRequest& req) {
+    if (req.protocol == BackendKind::Ftp)
+        return "ftp|" + req.ftp.host + ":" +
+               std::to_string(req.ftp.port) + "|" + req.ftp.user;
+    return "sftp|" + req.ssh.host + ":" +
+           std::to_string(req.ssh.port) + "|" + req.ssh.user;
+}
+
+// Queue order: priority descending, then original enqueue order. Using the
+// job id as the tie-breaker (rather than stable_sort over the current queue)
+// is important: if a Medium job is promoted to High and later demoted back
+// to Medium, it must still return BEHIND its same-priority peers.
+template <class JobPtr>
+bool jobComesBefore(const JobPtr& a, const JobPtr& b) {
+    const int ar = transferPriorityRank(a->priority);
+    const int br = transferPriorityRank(b->priority);
+    if (ar != br) return ar > br;
+    return a->id < b->id;
+}
+
+// Insert into an already sorted queue in O(log n) searches. The deque still
+// moves pointers on insertion, but avoids re-sorting a huge restored queue
+// for every 64-file streaming batch. Templates keep TransferQueue::Job
+// private; the pointer type is deduced at each member call site.
+template <class JobPtr>
+auto insertJobLocked(std::deque<JobPtr>& queue, const JobPtr& job)
+    -> typename std::deque<JobPtr>::iterator {
+    return queue.insert(
+        std::upper_bound(queue.begin(), queue.end(), job, jobComesBefore<JobPtr>),
+        job);
+}
+
+// mkdir -p over the remote parent chain (FTP flavor). The set is shared by
+// all workers: a 3,000-file upload used to issue MKD for every path prefix
+// of EVERY file (~10,000 control-channel round trips, almost all answering
+// "550 already exists"). Now each prefix is attempted at most once per
+// endpoint. Failures are still ignored (existing dirs / permissions), just
+// as before -- the transfer itself is the real check.
+void ensureRemoteDirFtp(FtpSession& ftp, const std::string& remotePath,
+                        const std::string& scope, std::mutex& mu,
+                        RemoteDirSet& done) {
     std::size_t pos = 0;
     while ((pos = remotePath.find('/', pos + 1)) != std::string::npos) {
         const std::string prefix = remotePath.substr(0, pos);
         if (prefix.size() < 2 || prefix.back() == ':' || prefix == "/")
             continue;
-        ftp.mkdir(prefix);
+        // Mark AND create under the same lock. A "mark first, create
+        // outside the lock" version has a nasty race: worker A marks /a
+        // and is still waiting for MKD /a, while worker B sees /a marked,
+        // marks /a/b as done and tries (and fails) to create it before
+        // its parent exists. Then nobody ever retries it. Serializing the
+        // first creation of each prefix also guarantees parents are made
+        // before children. Only a few dozen distinct dirs exist in a big
+        // tree, so holding the lock for one round trip is cheap.
+        std::lock_guard<std::mutex> lk(mu);
+        if (done.insert(scope + "|" + prefix).second)
+            ftp.mkdir(prefix);
     }
 }
 
 // mkdir -p over the remote parent chain (SFTP flavor, same contract).
-void ensureRemoteDirSftp(SftpSession& sftp, const std::string& remotePath) {
+void ensureRemoteDirSftp(SftpSession& sftp, const std::string& remotePath,
+                         const std::string& scope, std::mutex& mu,
+                         RemoteDirSet& done) {
     std::size_t pos = 0;
     while ((pos = remotePath.find('/', pos + 1)) != std::string::npos) {
         const std::string prefix = remotePath.substr(0, pos);
         if (prefix.size() < 2 || prefix.back() == ':' || prefix == "/")
             continue;
-        sftp.mkdir(prefix, 0755);
+        // Same atomic mark-and-create as the FTP flavor (parent-before-child
+        // guarantee across workers).
+        std::lock_guard<std::mutex> lk(mu);
+        if (done.insert(scope + "|" + prefix).second)
+            sftp.mkdir(prefix, 0755);
     }
+}
+
+// Identity of an FTP endpoint. A reused control connection is only valid
+// for the exact same server / credentials / encoding.
+std::string ftpEndpointKey(const FtpOptions& o) {
+    return o.host + ":" + std::to_string(o.port) + "|" + o.user + "|" +
+           (o.tls ? "T" : "-") + (o.implicitTls ? "I" : "-") + "|" +
+           o.initialPath + "|" + o.encoding;
+}
+
+// isTransientFtpError() is defined just below the anonymous namespace so it
+// can be exposed for unit tests (see tests/test_transfer_queue.cpp).
+
+// Interruptible backoff: a retry must not keep the emergency brake waiting.
+bool waitRetryMs(int ms, const std::atomic<bool>& stopping,
+                 const TransferControl& ctl) {
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(ms);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (stopping.load(std::memory_order_relaxed) ||
+            ctl.cancel.load(std::memory_order_relaxed)) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    return true;
 }
 
 // Throttled progress emitter: computes speed from wall-clock deltas and
@@ -190,6 +323,66 @@ RemoteStat remoteStatFor(const TransferRequest& req, HostKeyPolicy hkPolicy) {
 
 }  // namespace
 
+bool compressNeedsStoreFallback(TransferMode mode, bool customPushTemplate,
+                                bool remoteHasZstd) {
+    // Only the auto-chosen default agent depends on a system `zstd`. A
+    // custom template may point at any agent the user deployed, so we must
+    // not downgrade it based on a probe of `zstd` itself.
+    return mode == TransferMode::Compress && !customPushTemplate &&
+           !remoteHasZstd;
+}
+
+// Only transient network faults are worth an automatic retry. Auth errors,
+// bad URLs, local IO errors and explicit cancels must fail immediately.
+//
+// Exposed (declared in transfer_queue.hpp) so the regression test can pin
+// down the exact case that broke real downloads: libcurl reports truncation
+// as "Transferred a partial file" (lower-case p), while the old check looked
+// for "Partial file" (upper-case P) and therefore NEVER retried it. Users
+// saw a row go straight to Failed and had to click "reset and requeue"
+// manually -- which just hit the same congested server again.
+bool isTransientFtpError(const FtpResult& r) {
+    if (r.ok() || r.status == FtpStatus::Canceled) return false;
+    if (r.status == FtpStatus::AuthFailed ||
+        r.status == FtpStatus::BadUrl ||
+        r.status == FtpStatus::EngineUnavailable) return false;
+
+    // Prefer the raw CURLE code: it is version independent, unlike the
+    // human-readable wording. Numeric constants keep core free of a direct
+    // libcurl header dependency (see curl/curl.h for the values).
+    switch (r.curlCode) {
+        case 7:   // CURLE_COULDNT_CONNECT
+        case 8:   // CURLE_FTP_WEIRD_SERVER_REPLY
+        case 10:  // CURLE_FTP_ACCEPT_FAILED
+        case 12:  // CURLE_FTP_ACCEPT_TIMEOUT
+        case 15:  // CURLE_FTP_CANT_GET_HOST
+        case 16:  // CURLE_FTP_PORT_FAILED
+        case 18:  // CURLE_PARTIAL_FILE -- truncated download / upload
+        case 28:  // CURLE_OPERATION_TIMEDOUT
+        case 52:  // CURLE_GOT_NOTHING
+        case 55:  // CURLE_SEND_ERROR
+        case 56:  // CURLE_RECV_ERROR
+            return true;
+        default: break;
+    }
+
+    // Fallback for results built without a curl code and for future libcurl
+    // wordings: ASCII-lowercase substring match (case-insensitive).
+    std::string m = r.message;
+    for (char& c : m)
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    return m.find("timeout") != std::string::npos ||
+           m.find("timed out") != std::string::npos ||
+           m.find("couldn't connect") != std::string::npos ||
+           m.find("failed to connect") != std::string::npos ||
+           m.find("connection reset") != std::string::npos ||
+           m.find("connection refused") != std::string::npos ||
+           m.find("recv failure") != std::string::npos ||
+           m.find("send failure") != std::string::npos ||
+           m.find("response timeout") != std::string::npos ||
+           m.find("partial file") != std::string::npos;
+}
+
 void throttle(const TransferControl* ctl, std::uint64_t bytes) {
     if (!ctl || bytes == 0) return;
     const std::uint64_t limit = ctl->rate.bytesPerSecLimit.load();
@@ -226,12 +419,57 @@ TransferQueue::TransferQueue(unsigned workers, int progressMinIntervalMs)
     if (workers == 0) workers = 1;
     if (workers > 64) workers = 64;
     workerTarget_.store(workers);
+    // Fixed-size slots: each worker touches only its own index, so no lock
+    // is needed and the vector never reallocates while workers are running.
+    ftpSlots_.resize(64);
     for (unsigned i = 0; i < workers; ++i) {
         workers_.emplace_back([this, i] { workerLoop(static_cast<int>(i)); });
     }
 }
 
 TransferQueue::~TransferQueue() { shutdown(); }
+
+FtpResult TransferQueue::ftpSessionFor(int workerIndex,
+                                       const FtpOptions& opt,
+                                       FtpSession** out) {
+    if (out) *out = nullptr;
+    if (workerIndex < 0 ||
+        workerIndex >= static_cast<int>(ftpSlots_.size()))
+        return {FtpStatus::IoError, "invalid ftp worker index"};
+
+    FtpSlot& slot = ftpSlots_[static_cast<std::size_t>(workerIndex)];
+    const std::string key = ftpEndpointKey(opt);
+    if (slot.session && slot.endpointKey == key) {
+        // Reuse the live control connection: no new TCP handshake, no
+        // USER/PASS, no PWD probe for this file.
+        if (out) *out = slot.session.get();
+        return {};
+    }
+    slot.session.reset();   // closes the previous connection
+    auto fresh = std::make_unique<FtpSession>();
+    const FtpResult r = fresh->open(opt);
+    if (!r.ok()) {
+        slot.endpointKey.clear();
+        return r;
+    }
+    slot.endpointKey = key;
+    slot.session = std::move(fresh);
+    if (out) *out = slot.session.get();
+    return {};
+}
+
+void TransferQueue::releaseFtpSession(int workerIndex) {
+    if (workerIndex < 0 ||
+        workerIndex >= static_cast<int>(ftpSlots_.size())) return;
+    FtpSlot& slot = ftpSlots_[static_cast<std::size_t>(workerIndex)];
+    slot.session.reset();
+    slot.endpointKey.clear();
+}
+
+void TransferQueue::clearRemoteDirCache() {
+    std::lock_guard<std::mutex> lk(remoteDirMu_);
+    remoteDirsReady_.clear();
+}
 
 void TransferQueue::setEventCallback(EventCallback cb) {
     std::lock_guard<std::mutex> lk(mu_);
@@ -287,7 +525,7 @@ std::uint64_t TransferQueue::enqueue(TransferRequest req) {
         job->id = id;
         snapshot = job->req;
         all_.push_back(job);
-        queue_.push_back(std::move(job));
+        insertJobLocked(queue_, job);
     }
     // Persist BEFORE waking a worker, so the journal is complete by the
     // time the job can reach a terminal state and be trimmed.
@@ -306,13 +544,15 @@ std::uint64_t TransferQueue::enqueue(TransferRequest req) {
     qe.remotePath = snapshot.remotePath;
     qe.direction = snapshot.direction;
     qe.mode = snapshot.mode;
+    qe.priority = TransferPriority::Medium;
     emitEvent(qe);
     cvPop_.notify_one();
     return id;
 }
 
 std::vector<std::uint64_t> TransferQueue::enqueueBatch(
-    std::vector<TransferRequest> reqs) {
+    std::vector<TransferRequest> reqs,
+    const std::shared_ptr<std::atomic<bool>>& abort) {
     std::vector<std::uint64_t> ids;
     ids.reserve(reqs.size());
     if (reqs.empty()) return ids;
@@ -327,7 +567,11 @@ std::vector<std::uint64_t> TransferQueue::enqueueBatch(
 
     {
         std::lock_guard<std::mutex> lk(mu_);
-        if (stopping_.load()) {
+        // Checked under mu_ on purpose: cancelAll() also runs under mu_, so
+        // a folder scan cannot slip a fresh batch in after the emergency
+        // brake has already drained the queue.
+        if (stopping_.load() ||
+            (abort && abort->load(std::memory_order_relaxed))) {
             ids.assign(reqs.size(), 0);
             return ids;
         }
@@ -341,9 +585,15 @@ std::vector<std::uint64_t> TransferQueue::enqueueBatch(
                 jrecs.push_back(
                     TransferJournal::fromRequest(job->id, job->req));
             all_.push_back(job);
-            queue_.push_back(job);
-            added.push_back(std::move(job));
+            added.push_back(job);
         }
+        // Every newly created job starts at Medium with increasing ids, so
+        // the batch is one contiguous sorted run. Find its insertion point
+        // once instead of re-sorting the entire pending queue.
+        const auto pos = std::upper_bound(queue_.begin(), queue_.end(),
+                                          added.front(),
+                                          jobComesBefore<std::shared_ptr<Job>>);
+        queue_.insert(pos, added.begin(), added.end());
     }
 
     // One journal write for the whole batch (persist before waking workers).
@@ -363,6 +613,7 @@ std::vector<std::uint64_t> TransferQueue::enqueueBatch(
         qe.remotePath = job->req.remotePath;
         qe.direction = job->req.direction;
         qe.mode = job->req.mode;
+        qe.priority = TransferPriority::Medium;
         emitEvent(qe);
     }
     cvPop_.notify_all();
@@ -407,14 +658,86 @@ std::uint64_t TransferQueue::retry(std::uint64_t jobId, ConflictPolicy conflict)
     return enqueue(std::move(req));
 }
 
-std::vector<std::uint64_t> TransferQueue::enqueueTree(TransferRequest rootTemplate,
-                                                      std::string* error) {
+std::vector<std::uint64_t> TransferQueue::enqueueTree(
+    TransferRequest rootTemplate, std::string* error,
+    TreeEnqueueProgress onProgress) {
     std::vector<std::uint64_t> ids;
-    std::vector<TreeEntry> entries;
     std::string walkErr;
+    const bool upload =
+        rootTemplate.direction == TransferDirection::Upload;
+    bool aborted = false;
 
-    if (rootTemplate.direction == TransferDirection::Upload) {
-        if (!walkLocalTree(rootTemplate.localPath, entries, &walkErr)) {
+    // Micro-batches: the first files become transferable almost immediately
+    // without paying one lock + one journal write per file (which would be
+    // the bottleneck on a 100k-file tree). 64 files OR 150 ms means even a
+    // sparse remote tree with one file per directory starts quickly instead
+    // of waiting for the last LIST round-trip.
+    constexpr std::size_t kBatchFiles = 64;
+    const auto kBatchMaxAge = std::chrono::milliseconds(150);
+    std::vector<TransferRequest> pending;
+    pending.reserve(kBatchFiles);
+    auto lastFlush = std::chrono::steady_clock::now();
+    std::size_t queuedTotal = 0;
+
+    // Hands one batch to the queue. enqueueBatch() emits the Queued events
+    // and wakes the workers, so the first batch starts transferring while
+    // the walk is still listing the remaining directories.
+    auto flush = [&]() {
+        if (pending.empty()) return;
+        if (aborted) { pending.clear(); return; }
+        std::vector<TransferRequest> batchReqs;
+        batchReqs.swap(pending);
+        pending.reserve(kBatchFiles);
+        // abort is re-checked INSIDE enqueueBatch() while it holds mu_.
+        const auto batchIds = enqueueBatch(std::move(batchReqs),
+                                           rootTemplate.enqueueAbort);
+        lastFlush = std::chrono::steady_clock::now();
+        if (!batchIds.empty() && batchIds.front() == 0) {
+            // Queue is stopping / the emergency brake fired under the lock.
+            aborted = true;
+            if (error && error->empty())
+                *error = "已停止：扫描结果未加入队列";
+            return;
+        }
+        for (const std::uint64_t id : batchIds) {
+            if (id == 0) continue;
+            ids.push_back(id);
+            ++queuedTotal;
+        }
+        if (onProgress && queuedTotal > 0) onProgress(queuedTotal);
+    };
+
+    // Runs on the WALK's thread (this call's thread). Returning false stops
+    // the traversal right away, which is what makes an emergency stop
+    // terminate a multi-minute remote scan instead of merely discarding its
+    // already-collected result at the end.
+    TreeWalkSink sink = [&](const TreeEntry& e) -> bool {
+        if (aborted) return false;
+        if (rootTemplate.enqueueAbort &&
+            rootTemplate.enqueueAbort->load(std::memory_order_relaxed)) {
+            aborted = true;
+            pending.clear();   // never hand the unflushed tail to the queue
+            if (error) *error = "已停止：扫描结果未加入队列";
+            return false;
+        }
+        if (e.isDir) return true;   // parent dirs are made by the file jobs
+        TransferRequest req = rootTemplate;
+        req.enqueueAbort.reset();   // workers never consult it; avoid N refs
+        req.localPath = joinTreePath(rootTemplate.localPath, e.relPath);
+        req.remotePath = joinTreePath(rootTemplate.remotePath, e.relPath);
+        if (upload) req.ensureRemoteDir = true;
+        pending.push_back(std::move(req));
+        const auto now = std::chrono::steady_clock::now();
+        if (pending.size() >= kBatchFiles ||
+            now - lastFlush >= kBatchMaxAge) {
+            flush();
+        }
+        return !aborted;
+    };
+
+    if (upload) {
+        if (!walkLocalTree(rootTemplate.localPath, sink, &walkErr)) {
+            pending.clear();
             if (error) *error = "walk " + rootTemplate.localPath + ": " + walkErr;
             return ids;
         }
@@ -422,10 +745,12 @@ std::vector<std::uint64_t> TransferQueue::enqueueTree(TransferRequest rootTempla
         FtpSession ftp;
         const FtpResult r = ftp.open(rootTemplate.ftp);
         if (!r.ok()) {
+            pending.clear();
             if (error) *error = "ftp open: " + r.message;
             return ids;
         }
-        if (!walkRemoteTree(ftp, rootTemplate.remotePath, entries, &walkErr)) {
+        if (!walkRemoteTree(ftp, rootTemplate.remotePath, sink, &walkErr)) {
+            pending.clear();
             if (error) *error = "walk " + rootTemplate.remotePath + ": " + walkErr;
             return ids;
         }
@@ -438,30 +763,18 @@ std::vector<std::uint64_t> TransferQueue::enqueueTree(TransferRequest rootTempla
                                        rootTemplate.trustedHostKeyHex,
                                        &acceptedKey);
         if (!r.ok()) {
+            pending.clear();
             if (error) *error = "sftp open: " + r.message;
             return ids;
         }
-        if (!walkRemoteTree(sftp, rootTemplate.remotePath, entries, &walkErr)) {
+        if (!walkRemoteTree(sftp, rootTemplate.remotePath, sink, &walkErr)) {
+            pending.clear();
             if (error) *error = "walk " + rootTemplate.remotePath + ": " + walkErr;
             return ids;
         }
     }
 
-    for (const TreeEntry& e : entries) {
-        if (rootTemplate.enqueueAbort &&
-            rootTemplate.enqueueAbort->load(std::memory_order_relaxed)) {
-            if (error) *error = "已停止：扫描结果未加入队列";
-            return ids;
-        }
-        if (e.isDir) continue;   // created on the fly by the file jobs
-        TransferRequest req = rootTemplate;
-        req.localPath = joinTreePath(rootTemplate.localPath, e.relPath);
-        req.remotePath = joinTreePath(rootTemplate.remotePath, e.relPath);
-        if (rootTemplate.direction == TransferDirection::Upload)
-            req.ensureRemoteDir = true;
-        const std::uint64_t id = enqueue(std::move(req));
-        if (id != 0) ids.push_back(id);
-    }
+    if (!aborted) flush();   // tail: fewer than kBatchFiles files left
     return ids;
 }
 
@@ -504,6 +817,9 @@ std::size_t TransferQueue::cancelAll() {
     }
     cvPop_.notify_all();   // wake parked workers so they observe the empty queue
     cvIdle_.notify_all();
+    // A fresh start after the brake should re-create remote parent dirs
+    // (the user may have deleted them meanwhile).
+    clearRemoteDirCache();
     clearJournal();
     return stopped;
 }
@@ -540,6 +856,47 @@ bool TransferQueue::resume(std::uint64_t jobId) {
         if (j->id == jobId) { j->ctl.pause = false; return true; }
     }
     return false;
+}
+
+bool TransferQueue::setPriority(std::uint64_t jobId, TransferPriority value) {
+    TransferEvent changed;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        for (const auto& job : all_) {
+            if (job->id != jobId) continue;
+            // A worker already owns this job. Changing its priority now
+            // cannot affect scheduling and would only make the UI claim an
+            // order that does not exist.
+            if (job->state.load() != TransferState::Queued) return false;
+            if (job->priority == value) return true;
+            job->priority = value;
+            std::sort(queue_.begin(), queue_.end(),
+                      jobComesBefore<std::shared_ptr<Job>>);
+
+            changed.kind = TransferEvent::Kind::PriorityChanged;
+            changed.jobId = jobId;
+            changed.state = TransferState::Queued;
+            changed.mode = job->req.mode;
+            changed.priority = value;
+            changed.localPath = job->req.localPath;
+            changed.remotePath = job->req.remotePath;
+            changed.direction = job->req.direction;
+            break;
+        }
+        if (changed.kind != TransferEvent::Kind::PriorityChanged) return false;
+    }
+    // Wake workers so an idle/paused-resume path observes the new head.
+    cvPop_.notify_all();
+    emitEvent(changed);
+    return true;
+}
+
+TransferPriority TransferQueue::priority(std::uint64_t jobId) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& job : all_) {
+        if (job->id == jobId) return job->priority;
+    }
+    return TransferPriority::Medium;
 }
 
 bool TransferQueue::isPaused(std::uint64_t jobId) const {
@@ -705,6 +1062,14 @@ void TransferQueue::retireJob(std::shared_ptr<Job> job) {
 }
 
 void TransferQueue::workerLoop(int workerIndex) {
+    // Close this worker's cached FTP control connection when the worker
+    // leaves (pool shrink / shutdown), so idle sessions are not left open
+    // on the server.
+    struct SlotGuard {
+        TransferQueue& q;
+        int idx;
+        ~SlotGuard() { q.releaseFtpSession(idx); }
+    } slotGuard{*this, workerIndex};
     for (;;) {
         std::shared_ptr<Job> job = popJob(workerIndex);
         if (!job) return;
@@ -739,7 +1104,33 @@ void TransferQueue::workerLoop(int workerIndex) {
             }
         } guard{*this};
 
-        runJob(job.get());
+        // No exception may escape a worker thread's entry point: that calls
+        // std::terminate and kills the whole GUI (the "flash-exit" after a
+        // failed download). Convert any escape into a normal failed job.
+        auto failWithException = [this, &job](const std::string& msg) {
+            TransferEvent fe;
+            fe.jobId = job->id;
+            fe.kind = TransferEvent::Kind::Finished;
+            fe.state = TransferState::Failed;
+            fe.error = msg;
+            fe.localPath = job->req.localPath;
+            fe.remotePath = job->req.remotePath;
+            fe.direction = job->req.direction;
+            job->state = TransferState::Failed;
+            emitEvent(fe);
+            if (journal_ && journal_->enabled()) {
+                std::lock_guard<std::mutex> lk(journalMu_);
+                std::string jerr;
+                journal_->remove(job->id, &jerr);
+            }
+        };
+        try {
+            runJob(job.get(), workerIndex);
+        } catch (const std::exception& ex) {
+            failWithException(std::string("传输线程异常: ") + ex.what());
+        } catch (...) {
+            failWithException("传输线程未知异常");
+        }
         // runJob always ends in a terminal state (Done/Failed/Canceled/
         // Skipped) with the Finished event emitted: move the job (and its
         // request credentials) out of the active set.
@@ -747,7 +1138,7 @@ void TransferQueue::workerLoop(int workerIndex) {
     }
 }
 
-void TransferQueue::runJob(Job* job) {
+void TransferQueue::runJob(Job* job, int workerIndex) {
     const TransferRequest& req = job->req;
     TransferEvent ev;
     ev.jobId = job->id;
@@ -783,8 +1174,31 @@ void TransferQueue::runJob(Job* job) {
             mode = req.mode;
         }
     }
+
+    // The Compress pipeline is a raw SSH exec channel running a remote
+    // decompressor (`zstd -d -c - -o {file}` by default). A minimal Linux
+    // host without the zstd package answers exit 127 "command not found"
+    // AFTER the whole file has been compressed and streamed, so auto-Decide
+    // would otherwise guarantee a failure there. Probe once per host and
+    // fall back to ordinary SFTP, which needs nothing on the remote but the
+    // sftp subsystem. A caller-supplied template is an explicit choice and
+    // is never second-guessed.
+    // Only open a probe exec channel when the default agent would actually
+    // be used: downloads, Store/Ftz1 jobs and custom templates must not pay
+    // an extra SSH round trip per job.
+    bool hostHasZstd = true;
+    if (mode == TransferMode::Compress && req.pushCommandTemplate.empty()) {
+        hostHasZstd = remoteHasZstd(req.ssh, req.trustedHostKeyHex, hkPolicy);
+    }
+    if (compressNeedsStoreFallback(mode, !req.pushCommandTemplate.empty(),
+                                   hostHasZstd)) {
+        mode = TransferMode::Store;
+        ev.note = "远端未安装 zstd，已自动改用普通 SFTP 直传";
+    }
+
     ev.kind = TransferEvent::Kind::Started;
     ev.mode = mode;
+    ev.priority = job->priority;
     ev.decision = decision;
     ev.state = TransferState::Running;
     ev.localPath = req.localPath;
@@ -847,6 +1261,32 @@ void TransferQueue::runJob(Job* job) {
     // downloads land in trees that may not exist yet).
     if (req.direction == TransferDirection::Download)
         ensureLocalParentDir(req.localPath);
+
+    // A same-named FOLDER at the destination cannot be opened with "wb".
+    // Without this check the backend fails with an opaque "cannot open
+    // local ..." and the user is left staring at a folder where the file
+    // should be (the "xxx.conf downloaded as a folder" report).
+    if (req.direction == TransferDirection::Download &&
+        localPathIsDirectory(req.localPath)) {
+        TransferEvent se;
+        se.jobId = job->id;
+        se.kind = TransferEvent::Kind::Finished;
+        se.state = TransferState::Failed;
+        se.mode = mode;
+        se.localPath = req.localPath;
+        se.remotePath = req.remotePath;
+        se.direction = req.direction;
+        se.error = "目标已是同名文件夹，无法写入文件；请删除或改名后重试：" +
+                   req.localPath;
+        job->state = TransferState::Failed;
+        emitEvent(se);
+        if (journal_ && journal_->enabled()) {
+            std::lock_guard<std::mutex> lk(journalMu_);
+            std::string jerr;
+            journal_->remove(job->id, &jerr);
+        }
+        return;
+    }
 
     auto emitProgress = [&](bool force = false) {
         if (!gate.pass(force)) return;
@@ -968,45 +1408,143 @@ void TransferQueue::runJob(Job* job) {
             }
         }
     } else if (req.protocol == BackendKind::Ftp) {
-        FtpSession ftp;
-        FtpResult r = ftp.open(req.ftp);
-        if (!r.ok()) {
-            error = std::string("ftp open: ") + r.message;
-            finalState = TransferState::Failed;
-        } else {
+        // Shared-hosting FTP servers cap concurrent connections per IP and
+        // throttle rapid logins. The old code opened a NEW connection
+        // (TCP + USER/PASS + PWD) for EVERY file, so a 3,000-file upload
+        // looked like a connection flood and produced exactly the two log
+        // lines we saw: "connect/auth check (PWD): Connection timed out
+        // after 10001 ms" and "upload: Timeout was reached".
+        //
+        // Now: one long-lived control connection per worker, remote parent
+        // dirs created only once, and a transient timeout retried with
+        // backoff on a FRESH connection (a half-dead socket must never be
+        // reused).
+        constexpr int kMaxFtpAttempts = 3;
+        const std::string scope = remoteDirScope(req);
+        int attemptsMade = 0;
+        auto retryFtp = [&](int attempt, bool truncated = false) -> bool {
+            TransferEvent pe;
+            pe.jobId = job->id;
+            pe.kind = TransferEvent::Kind::Progress;
+            pe.state = TransferState::Running;
+            pe.mode = mode;
+            pe.progress = tp;
+            // A truncated transfer usually means the server dropped a data
+            // connection (concurrency cap / throttling). Give it longer to
+            // recover than a plain connect timeout.
+            pe.note = (truncated ? "传输被中断（不完整），正在重试 ("
+                                 : "连接/传输超时，正在重试 (") +
+                      std::to_string(attempt + 1) + "/" +
+                      std::to_string(kMaxFtpAttempts - 1) + ")…";
+            pe.localPath = req.localPath;
+            pe.remotePath = req.remotePath;
+            pe.direction = req.direction;
+            emitEvent(pe);
+            // 600/1500 ms for timeouts; 1200/3000 ms for truncated data so
+            // a busy shared host can drain its pending connections.
+            const int base = truncated ? 1200 : 600;
+            const int step = truncated ? 1800 : 900;
+            return waitRetryMs(base + attempt * step, stopping_, job->ctl);
+        };
+
+        for (int attempt = 0; attempt < kMaxFtpAttempts; ++attempt) {
+            attemptsMade = attempt + 1;
+            if (stopping_.load(std::memory_order_relaxed) ||
+                job->ctl.cancel.load(std::memory_order_relaxed)) {
+                finalState = TransferState::Canceled;
+                break;
+            }
+
+            FtpOptions opt = req.ftp;
+            // Give a congested server progressively more time to answer
+            // the handshake on retries (10 s -> 15 s -> 20 s).
+            opt.connectTimeoutMs = req.ftp.connectTimeoutMs + attempt * 5000;
+            FtpSession* ftp = nullptr;
+            const FtpResult openRes = ftpSessionFor(workerIndex, opt, &ftp);
+            if (!openRes.ok()) {
+                error = std::string("ftp open: ") + openRes.message;
+                if (isTransientFtpError(openRes) &&
+                    attempt + 1 < kMaxFtpAttempts) {
+                    releaseFtpSession(workerIndex);
+                    if (retryFtp(attempt)) continue;
+                    finalState = TransferState::Canceled;
+                    break;
+                }
+                finalState = TransferState::Failed;
+                break;
+            }
+
             if (req.direction == TransferDirection::Upload &&
                 req.ensureRemoteDir) {
-                ensureRemoteDirFtp(ftp, req.remotePath);
+                ensureRemoteDirFtp(*ftp, req.remotePath, scope,
+                                   remoteDirMu_, remoteDirsReady_);
             }
+            resumePrefix = 0;
             if (req.resume) {
                 if (req.direction == TransferDirection::Upload) {
                     std::uint64_t remoteSize = 0;
-                    if (ftp.size(req.remotePath, &remoteSize).ok())
+                    if (ftp->size(req.remotePath, &remoteSize).ok())
                         resumePrefix = remoteSize;
                 } else {
                     resumePrefix = localFileSize(req.localPath);
                 }
             }
-            ftp.setProgressCallback(
+            ftp->setProgressCallback(
                 [&](std::uint64_t moved, std::uint64_t total) {
                     mapProgress(moved, total);
                 });
             std::uint64_t moved = 0;
-            FtpResult tr = req.direction == TransferDirection::Upload
-                ? ftp.upload(req.localPath, req.remotePath, resumePrefix,
-                             &moved, &job->ctl)
-                : ftp.download(req.remotePath, req.localPath, resumePrefix,
-                               &moved, &job->ctl);
+            const FtpResult tr =
+                req.direction == TransferDirection::Upload
+                    ? ftp->upload(req.localPath, req.remotePath, resumePrefix,
+                                  &moved, &job->ctl)
+                    : ftp->download(req.remotePath, req.localPath,
+                                    resumePrefix, &moved, &job->ctl);
+            // The session outlives this job now: never leave a callback
+            // capturing this stack frame (mapProgress / tp / job) behind.
+            ftp->setProgressCallback(nullptr);
             if (tr.status == FtpStatus::Canceled) {
                 finalState = TransferState::Canceled;
-            } else if (!tr.ok()) {
-                error = tr.message;
-                finalState = TransferState::Failed;
-            } else {
-                tp.bytesMoved = resumePrefix + moved;
-                tp.bytesTotal = std::max(tp.bytesTotal, tp.bytesMoved);
-                tp.bytesOnWire = tp.bytesMoved;
+                break;
             }
+            if (!tr.ok()) {
+                error = tr.message;
+                const bool truncated = tr.curlCode == 18 /* CURLE_PARTIAL_FILE */;
+                if (isTransientFtpError(tr) &&
+                    attempt + 1 < kMaxFtpAttempts) {
+                    // FtpSession::download() already deletes a truncated
+                    // local file; clear it here too so a retry can never
+                    // append to a broken prefix (and so a failed job does
+                    // not leave a fake "downloaded" file on disk).
+                    if (req.direction == TransferDirection::Download && truncated)
+                        removeLocalFileUtf8(req.localPath);
+                    // A half-dead control connection must not be reused.
+                    releaseFtpSession(workerIndex);
+                    if (retryFtp(attempt, truncated)) continue;
+                    finalState = TransferState::Canceled;
+                    break;
+                }
+                finalState = TransferState::Failed;
+                break;
+            }
+            tp.bytesMoved = resumePrefix + moved;
+            tp.bytesTotal = std::max(tp.bytesTotal, tp.bytesMoved);
+            tp.bytesOnWire = tp.bytesMoved;
+            finalState = TransferState::Done;
+            break;
+        }
+        if (finalState == TransferState::Failed && attemptsMade > 1)
+            error += "（已自动重试 " + std::to_string(attemptsMade - 1) +
+                     " 次仍失败）";
+        // A truncated transfer that survived all retries is almost always
+        // the server cutting concurrent PASV data connections. Tell the
+        // user what to change instead of leaving an opaque curl string.
+        if (finalState == TransferState::Failed) {
+            std::string low = error;
+            for (char& c : low)
+                if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+            if (low.find("partial file") != std::string::npos)
+                error += "；服务器可能限制了并发连接数，请把「并发数」调到 2 后重试";
         }
     } else if (mode == TransferMode::Store) {
         // SFTP: reuse this worker's session when the endpoint matches.
@@ -1021,7 +1559,8 @@ void TransferQueue::runJob(Job* job) {
         } else {
             if (req.direction == TransferDirection::Upload &&
                 req.ensureRemoteDir) {
-                ensureRemoteDirSftp(sftp, req.remotePath);
+                ensureRemoteDirSftp(sftp, req.remotePath, remoteDirScope(req),
+                                    remoteDirMu_, remoteDirsReady_);
             }
             if (req.resume) {
                 if (req.direction == TransferDirection::Upload) {
@@ -1069,7 +1608,9 @@ void TransferQueue::runJob(Job* job) {
             std::string hk;
             if (sftpHelper->open(req.ssh, req.trustedHostKeyHex, &hk).ok()) {
                 if (req.ensureRemoteDir)
-                    ensureRemoteDirSftp(*sftpHelper, req.remotePath);
+                    ensureRemoteDirSftp(*sftpHelper, req.remotePath,
+                                        remoteDirScope(req), remoteDirMu_,
+                                        remoteDirsReady_);
                 if (req.resume) {
                     std::uint64_t remoteSize = 0;
                     if (sftpHelper->size(req.remotePath, &remoteSize).ok()) {
@@ -1227,6 +1768,31 @@ bool runRemoteCommand(const SshEndpoint& ep, const std::string& command,
     return true;
 }
 
+// The exec-channel Compress pipeline runs `zstd -d -c - -o {file}` on the
+// remote host. Minimal AlmaLinux/CentOS/RHEL images ship without the zstd
+// package, so bash answers 127 "zstd: command not found" only AFTER the
+// whole local file has been compressed and streamed. Probe once per host
+// (cached for the process lifetime); runJob() uses the answer to downgrade
+// such jobs to plain SFTP before sending a single byte.
+bool remoteHasZstd(const SshEndpoint& ep,
+                   const std::vector<std::string>& trusted,
+                   HostKeyPolicy hkPolicy) {
+    static std::mutex cacheMu;
+    static std::map<std::string, bool> cache;
+    const std::string key = ep.host + ":" + std::to_string(ep.port) + "@" + ep.user;
+    {
+        std::lock_guard<std::mutex> lk(cacheMu);
+        const auto it = cache.find(key);
+        if (it != cache.end()) return it->second;
+    }
+    const std::string probe = "command -v zstd >/dev/null 2>&1";
+    std::string probeErr;
+    const bool ok = runRemoteCommand(ep, probe, trusted, hkPolicy, &probeErr);
+    std::lock_guard<std::mutex> lk(cacheMu);
+    cache[key] = ok;
+    return ok;
+}
+
 // A directory upload/download can only use `tar --zstd` when the remote
 // actually has the zstd executable. Minimal AlmaLinux/CentOS installs
 // usually do NOT, and GNU tar then dies with "zstd: Cannot exec". Probe
@@ -1337,7 +1903,9 @@ void TransferQueue::runDirArchiveJob(Job* job, const TransferEvent& started) {
                 // Make the target directory (and its parents) via SFTP, then
                 // stream the archive up and unpack it on the remote. Plain
                 // `tar -xf` is used when the host has no zstd executable.
-                ensureRemoteDirSftp(*sftpSess, req.remotePath);
+                ensureRemoteDirSftp(*sftpSess, req.remotePath,
+                                    remoteDirScope(req), remoteDirMu_,
+                                    remoteDirsReady_);
                 sftpSess->mkdir(req.remotePath);
                 sftpSess->setProgressCallback([&](std::uint64_t m, std::uint64_t t) {
                     emitProgress(m, t);
@@ -1416,21 +1984,36 @@ void TransferQueue::runDirArchiveJob(Job* job, const TransferEvent& started) {
                         finalState = TransferState::Failed;
                         std::remove(tmp.c_str());
                     } else {
-                        // 3) extract locally into localPath (the target
-                        //    folder), then drop the remote archive.
-                        createDirUtf8(req.localPath);
-                        const DirArchiveStatus as = useZstd
-                            ? extractArchive(tmp, req.localPath)
-                            : extractArchiveRaw(tmp, req.localPath);
-                        std::remove(tmp.c_str());
-                        if (as != DirArchiveStatus::Ok) {
-                            error = std::string("解压失败: ") + dirArchiveStatusName(as);
+                        // 3) extract locally. Guard before creating the
+                        //    destination: if a same-named FILE is already
+                        //    there (or the remote path was misclassified as
+                        //    a folder), creating a directory here is exactly
+                        //    what turns "xxx.conf" into a folder.
+                        const DWORD dstAttrs = GetFileAttributesW(
+                            toWide(req.localPath).c_str());
+                        if (dstAttrs != INVALID_FILE_ATTRIBUTES &&
+                            !(dstAttrs & FILE_ATTRIBUTE_DIRECTORY)) {
+                            error = "目标已是同名文件，无法作为文件夹解压：" +
+                                    req.localPath;
                             finalState = TransferState::Failed;
+                            std::remove(tmp.c_str());
                         } else {
-                            // Remove the remote archive now that we have it
-                            // unpacked locally.
-                            SftpResult rr = s.removeFile(remoteArchive);
-                            (void)rr;
+                            if (dstAttrs == INVALID_FILE_ATTRIBUTES)
+                                createDirUtf8(req.localPath);
+                            const DirArchiveStatus as = useZstd
+                                ? extractArchive(tmp, req.localPath)
+                                : extractArchiveRaw(tmp, req.localPath);
+                            std::remove(tmp.c_str());
+                            if (as != DirArchiveStatus::Ok) {
+                                error = std::string("解压失败: ") +
+                                        dirArchiveStatusName(as);
+                                finalState = TransferState::Failed;
+                            } else {
+                                // Remove the remote archive now that we have
+                                // it unpacked locally.
+                                SftpResult rr = s.removeFile(remoteArchive);
+                                (void)rr;
+                            }
                         }
                     }
                 }

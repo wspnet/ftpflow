@@ -262,16 +262,15 @@ QVariant LocalFsModel::data(const QModelIndex& idx, int role) const {
     // Fixed group key for EntrySortProxyModel: ".." pinned first, folders
     // above files, regardless of the active column or sort direction.
     if (role == kEntryKindRole)
-        return isParentRow(idx) ? 0
-             : (e.type == EntryType::Directory ? 1 : 2);
+        return isParentRow(idx) ? 0 : (isFolderLike(e) ? 1 : 2);
     if (role == kDirFirstSortRole) {
         switch (idx.column()) {
             case ColName:
-                return e.type == EntryType::Directory
+                return isFolderLike(e)
                     ? QStringLiteral("0") + QString::fromStdString(e.name)
                     : QStringLiteral("1") + QString::fromStdString(e.name);
             case ColSize:
-                return e.type == EntryType::Directory
+                return isFolderLike(e)
                     ? QVariant::fromValue<qlonglong>(-1)
                     : QVariant::fromValue<qlonglong>(
                           static_cast<qlonglong>(e.size));

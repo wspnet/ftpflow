@@ -68,4 +68,10 @@ std::uint64_t localFileSizeUtf8(const std::string& utf8Path);
 // work.
 bool createDirUtf8(const std::string& utf8Path);
 
+// Delete a LOCAL file whose path is UTF-8. std::remove() goes through the
+// ANSI code page and silently fails on a Chinese path, so a truncated
+// download would be left on disk and later resumed from a corrupt prefix.
+// Returns true when the file is gone (or was never there).
+bool removeLocalFileUtf8(const std::string& utf8Path);
+
 }  // namespace ftpflow

@@ -195,4 +195,17 @@ bool createDirUtf8(const std::string& utf8Path) {
     return GetLastError() == ERROR_ALREADY_EXISTS;
 }
 
+bool removeLocalFileUtf8(const std::string& utf8Path) {
+    if (utf8Path.empty()) return false;
+    const int wn = MultiByteToWideChar(CP_UTF8, 0, utf8Path.data(),
+                                       (int)utf8Path.size(), nullptr, 0);
+    if (wn <= 0) return false;
+    std::wstring w((size_t)wn, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8Path.data(), (int)utf8Path.size(),
+                        &w[0], wn);
+    if (DeleteFileW(w.c_str())) return true;
+    // ERROR_FILE_NOT_FOUND is success: the caller only needs the file gone.
+    return GetLastError() == ERROR_FILE_NOT_FOUND;
+}
+
 }  // namespace ftpflow

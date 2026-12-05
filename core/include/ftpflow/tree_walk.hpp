@@ -8,13 +8,17 @@
 //                   nested files at "dir/name", "a/b/c.txt", ...
 //
 // Local walks use Win32 directly (the vfs_local backend is page-oriented
-// for UI; recursive transfer wants the whole tree at once). Remote walks
-// drive an open session (SFTP readdir / FTP LIST) and do NOT follow
-// directory symlinks -- a link lands in the list as a plain entry so the
-// transfer layer can decide (SFTP reads follow the link server-side).
+// for UI). Both a streaming form (per-entry callback, used by transfers so
+// a large tree starts moving before the scan finishes) and a collecting
+// form (sorted vector, used by tar packing / recursive deletion) share the
+// same traversal. Remote walks drive an open session (SFTP readdir / FTP
+// LIST) and do NOT follow directory symlinks -- a link lands in the list
+// as a plain entry so the transfer layer can decide (SFTP reads follow the
+// link server-side).
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -29,17 +33,41 @@ struct TreeEntry {
     std::uint64_t size = 0;   // files; symlinks may report 0
 };
 
-// Walks a local directory tree (Win32). Returns false on a hard failure
-// (root missing / unreadable); per-entry errors are reported through
-// `error` but the walk continues (best effort, like robocopy).
+// Streaming sink: invoked ONCE PER ENTRY, as soon as that entry is
+// discovered (depth-first), rather than after the whole tree has been
+// collected. Directory entries arrive before their children. Returning
+// false stops the walk immediately -- used for cooperative abort during a
+// long remote scan. An empty sink is allowed (walk still runs).
+using TreeWalkSink = std::function<bool(const TreeEntry&)>;
+
+// ---- Streaming walks -----------------------------------------------------
+// Used by TransferQueue::enqueueTree so the first files can be handed to
+// the workers while the walk is still listing the rest of the tree.
+// Returns false only on a HARD failure (root missing / unreadable / session
+// not open / root listing failed). A sink-requested early stop is NOT a
+// failure; callers detect it through their own abort flag. Per-entry
+// errors are reported through `error` but the walk continues (best effort).
+bool walkLocalTree(const std::string& rootDir, const TreeWalkSink& sink,
+                   std::string* error = nullptr);
+
+bool walkRemoteTree(SftpSession& sftp, const std::string& rootDir,
+                    const TreeWalkSink& sink, std::string* error = nullptr);
+
+bool walkRemoteTree(FtpSession& ftp, const std::string& rootDir,
+                    const TreeWalkSink& sink, std::string* error = nullptr);
+
+// ---- Collecting walks (backward compatible) ------------------------------
+// Same traversal, but materializes a flat vector sorted by relPath. Used
+// by dir_archive (tar order), recursive deletion (deepest-first via a
+// reverse iteration) and the tests. Implemented on top of the streaming
+// forms so both paths cannot drift apart.
+// Returns false on a hard failure as above.
 bool walkLocalTree(const std::string& rootDir, std::vector<TreeEntry>& out,
                    std::string* error = nullptr);
 
-// Walks a remote tree over an open SFTP session.
 bool walkRemoteTree(SftpSession& sftp, const std::string& rootDir,
                     std::vector<TreeEntry>& out, std::string* error = nullptr);
 
-// Walks a remote tree over an open FTP session (LIST-based).
 bool walkRemoteTree(FtpSession& ftp, const std::string& rootDir,
                     std::vector<TreeEntry>& out, std::string* error = nullptr);
 

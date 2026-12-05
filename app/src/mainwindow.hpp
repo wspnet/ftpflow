@@ -5,10 +5,12 @@
 #include <QtWidgets/QDockWidget>
 #include <QtWidgets/QMainWindow>
 
+#include <atomic>
 #include <chrono>
 #include <future>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <vector>
 
 #include <QList>
@@ -87,8 +89,14 @@ private slots:
     // Emergency brake (Ctrl+Shift+X): stop ALL jobs at once, drop every
     // queue row and truncate the journal so a restart stays clean.
     void onEmergencyStop();
-    // Refresh the "(n)" counts in the three bucket tab titles.
+    // Refresh the "(n)" counts in the three bucket tab titles AND the live
+    // status-bar queue summary. Called by a repeating timer, never once per
+    // event (see transferCountTimer_).
     void updateTransferTabCounts();
+    // Worker-thread events are buffered and drained in bounded batches on
+    // the UI thread: one queued call per burst instead of one per event.
+    void armEventFlush();
+    void flushPendingEvents();
     // Append a timestamped line to the bottom message log (FileZilla-style).
     void appendLog(const QString& line);
     // Show/hide the transfer queue dock (toggled from the status-bar button
@@ -343,10 +351,29 @@ private:
     // this single-shot timer; one refresh runs after the burst settles.
     QTimer* remoteRefreshTimer_ = nullptr;
 
-    // Debounced tab-count refresh: with a huge restored queue, scanning all
-    // jobUi_ entries on every Queued event is quadratic. One timer run after
-    // a burst keeps the counters correct without freezing the UI.
+    // Live queue counters. This MUST be a repeating timer: the old one-shot
+    // was re-armed on every event, so a steady scan stream starved it and
+    // the counts only appeared after the LAST file had been queued.
     QTimer* transferCountTimer_ = nullptr;
+    qint64 lastStatsRefreshMs_ = 0;
+    // A separate status-bar label (refreshStatusBar() owns statusLabel_, so
+    // the transfer summary is never accidentally overwritten) plus an
+    // overall completion bar.
+    QLabel* transferStatLabel_ = nullptr;
+    QProgressBar* queueProgress_ = nullptr;
+
+    // Worker -> UI event buffer. The mutex is held only for a push/swap; the
+    // atomic flag makes sure at most one flush lambda is in flight.
+    std::mutex pendingEventsMu_;
+    std::vector<TransferEvent> pendingEvents_;
+    std::atomic<bool> eventFlushArmed_{false};
+
+    // Folder scans stream files into the queue while they are still running.
+    // activeScans_/scanVerb_ are UI-thread only; scanFound_ is bumped by the
+    // scan thread after every micro-batch and read by the stats timer.
+    int activeScans_ = 0;
+    QString scanVerb_;
+    std::atomic<qint64> scanFound_{0};
     // Bumped by the emergency brake. A folder scan still running at that
     // moment must not re-enqueue its results after the stop.
     quint64 queueStopEpoch_ = 0;
@@ -387,7 +414,9 @@ private:
         QString targetPath;      // destination directory / full path
         QString direction;       // "上传" / "下载"
         QString error;           // last failure text (survives the final refresh)
+        QString retryNote;       // transient status ("正在重试 1/2…")
         TransferMode mode = TransferMode::Store;
+        TransferPriority priority = TransferPriority::Medium;
         TransferState state = TransferState::Queued;
         double pct = 0.0;
         double speedBps = 0.0;   // latest instantaneous speed (for ETA)
@@ -403,6 +432,11 @@ private:
     // the list that now owns the item (nullptr if the job is unknown).
     QListWidget* placeTransferItem(std::uint64_t jobId,
                                    QListWidgetItem* item);
+    // Reorder only the waiting rows: Running stays pinned at the top in
+    // start order, Queued follows priority descending then job id (FIFO).
+    void sortQueuedTransferRows();
+    // Apply a priority to every selected job that is still waiting.
+    void setSelectedTransferPriority(TransferPriority priority);
 };
 
 }  // namespace ftpflow

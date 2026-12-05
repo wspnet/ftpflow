@@ -145,6 +145,22 @@ DirArchiveStatus writeTarStream(const std::string& srcDir,
     return DirArchiveStatus::Ok;
 }
 
+// Creates the parent chain of `full` (both '/' and '\\' separators) and
+// NEVER `full` itself. The previous inline loops used `i <= last` with
+// `last` possibly == npos, i.e. an unbounded loop indexing past the string
+// and a substr() out_of_range escaping the transfer worker thread.
+void ensureParentDirs(const std::string& full) {
+    const std::size_t last = full.find_last_of("/\\");
+    if (last == std::string::npos || last == 0) return;
+    for (std::size_t i = 1; i < last; ++i) {
+        if (full[i] != '/' && full[i] != '\\') continue;
+        const std::string seg = full.substr(0, i);
+        if (seg.size() < 2 || seg.back() == ':') continue;
+        createDirUtf8(seg);
+    }
+    createDirUtf8(full.substr(0, last));
+}
+
 // Reads a plain ustar stream from `tarPath` into `dstDir`.
 DirArchiveStatus extractTarStream(const std::string& tarPath,
                                   const std::string& dstDir) {
@@ -183,30 +199,22 @@ DirArchiveStatus extractTarStream(const std::string& tarPath,
             result = DirArchiveStatus::UnsafePath;
             break;
         }
-        // Strip trailing '/' for directories.
-        while (!name.empty() && name.back() == '/') name.pop_back();
+        // Strip trailing separator for directories (both styles: a Windows
+        // tar may emit '\\'; leaving it would build a bogus joined path).
+        while (!name.empty() &&
+               (name.back() == '/' || name.back() == '\\')) name.pop_back();
 
         const std::string full = joinTreePath(dstDir, name);
         if (typeflag == '5') {
-            // Directory: create (recursively, best effort).
-            // Use Win32 CreateDirectoryW via text_codec's wide helper path.
-            const std::size_t last = full.find_last_of("/\\");
-            for (std::size_t i = 1; i <= last; ++i) {
-                if (full[i] != '/' && full[i] != '\\') continue;
-                const std::string seg = full.substr(0, i);
-                if (seg.size() < 2 || seg.back() == ':') continue;
-                createDirUtf8(seg);
-            }
+            // Directory: create its parent chain, then the directory itself.
+            ensureParentDirs(full);
             createDirUtf8(full);
         } else if (typeflag == '0' || typeflag == '\0') {
-            // Regular file: ensure parent dir, then write content.
-            const std::size_t last = full.find_last_of("/\\");
-            for (std::size_t i = 1; i <= last; ++i) {
-                if (full[i] != '/' && full[i] != '\\') continue;
-                const std::string seg = full.substr(0, i);
-                if (seg.size() < 2 || seg.back() == ':') continue;
-                createDirUtf8(seg);
-            }
+            // Regular file: create ONLY the parent chain -- never `full`
+            // itself, otherwise a member such as "jinrongwatch.com.conf"
+            // becomes a folder and the write below fails with an opaque
+            // "cannot open" error.
+            ensureParentDirs(full);
             std::FILE* out = openLocalFile(full, "wb");
             if (!out) { result = DirArchiveStatus::IoError; break; }
             std::uint64_t remaining = size;

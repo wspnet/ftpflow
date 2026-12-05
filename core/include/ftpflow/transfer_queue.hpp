@@ -21,6 +21,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "ftpflow/compress_decide.hpp"
@@ -36,9 +37,37 @@ namespace ftpflow {
 
 class TransferJournal;   // defined in transfer_journal.hpp (includes us)
 
+// True when an FTP failure is transient (timeout, reset, truncated
+// transfer, ...) and worth an automatic retry. Exposed for unit testing;
+// implemented in transfer_queue.cpp.
+bool isTransientFtpError(const FtpResult& r);
+
+// A "Compress" upload runs a remote decompressor over a raw SSH exec
+// channel (default: `zstd -d -c - -o {file}`). A host without the zstd
+// binary can never finish that pipeline -- the shell exits 127 after the
+// whole file has been streamed -- so the queue must downgrade to ordinary
+// SFTP. A caller-supplied command template is an explicit choice (e.g. a
+// pre-deployed ftpcli zdecode agent) and is never overridden. Pure policy
+// helper, exposed for unit testing; implemented in transfer_queue.cpp.
+bool compressNeedsStoreFallback(TransferMode mode, bool customPushTemplate,
+                                bool remoteHasZstd);
+
 enum class TransferState : std::uint8_t {
     Queued, Running, Done, Failed, Canceled, Skipped,
 };
+
+// Scheduling priority for jobs that have not started yet. Higher values
+// are dequeued first; jobs with the same priority keep their original
+// enqueue order (FIFO). Running jobs are never reordered or interrupted.
+enum class TransferPriority : std::uint8_t {
+    Highest,
+    High,
+    Medium,
+    Low,
+};
+
+const char* transferPriorityName(TransferPriority priority);
+int transferPriorityRank(TransferPriority priority);
 
 // How a transfer behaves when the destination file already exists.
 enum class ConflictPolicy : std::uint8_t {
@@ -136,14 +165,20 @@ struct TransferRequest {
 };
 
 struct TransferEvent {
-    enum class Kind : std::uint8_t { Queued, Started, Progress, Finished };
+    enum class Kind : std::uint8_t {
+        Queued, Started, Progress, PriorityChanged, Finished,
+    };
     Kind kind = Kind::Started;
     std::uint64_t jobId = 0;
     TransferState state = TransferState::Queued;
     TransferMode mode = TransferMode::Store;   // effective pipeline
+    TransferPriority priority = TransferPriority::Medium;
     TransferProgress progress;
     Decision decision;                          // funnel result (Started)
     std::string error;                          // Failed detail
+    // Transient, human-readable status shown on a running row (e.g. a
+    // connection timeout being retried). Never set on terminal events.
+    std::string note;
     // Source/target paths, populated on Queued/Started so the UI can label
     // the row without keeping the original request around.
     std::string localPath;
@@ -185,7 +220,14 @@ public:
     // doesn't stall on per-file locking + per-file journal disk IO. Returns
     // the job ids in order (one per input, 0 for any that failed to enqueue
     // because the queue is stopping).
-    std::vector<std::uint64_t> enqueueBatch(std::vector<TransferRequest> reqs);
+    //
+    // `abort` is checked WHILE HOLDING mu_, so a folder scan cannot refill
+    // the queue in the window between an emergency stop's cancelAll() and
+    // the scan thread observing its own abort flag. When it fires (or the
+    // queue is stopping) every returned id is 0 and nothing is enqueued.
+    std::vector<std::uint64_t> enqueueBatch(
+        std::vector<TransferRequest> reqs,
+        const std::shared_ptr<std::atomic<bool>>& abort = {});
 
     // Re-enqueue a fresh copy of a terminal (Failed/Canceled/Skipped) job's
     // ORIGINAL request -- same endpoint, same credentials -- no matter what
@@ -197,14 +239,30 @@ public:
     // id, or 0 when the job is unknown or not in a retryable state.
     std::uint64_t retry(std::uint64_t jobId, ConflictPolicy conflict);
 
-    // Recursive directory transfer. The template's localPath/remotePath
-    // name the ROOTS: uploads walk the local tree, downloads walk the
-    // remote tree (SFTP readdir / FTP LIST). One job per file; uploads
-    // set ensureRemoteDir so remote parents are created on the fly.
-    // Returns the job ids; empty + *error when the walk fails. Events
-    // fire exactly like plain enqueue() jobs.
-    std::vector<std::uint64_t> enqueueTree(TransferRequest rootTemplate,
-                                           std::string* error = nullptr);
+    // Called on the enqueueTree caller's thread after each micro-batch of
+    // files has been handed to the queue, with the running total. Lets a UI
+    // (or a test) observe progress while the tree is STILL being scanned.
+    using TreeEnqueueProgress = std::function<void(std::size_t queuedSoFar)>;
+
+    // Streaming recursive directory transfer. The template's localPath /
+    // remotePath name the ROOTS: uploads walk the local tree, downloads
+    // walk the remote tree (SFTP readdir / FTP LIST). One job per file;
+    // uploads set ensureRemoteDir so remote parents are created on the fly.
+    //
+    // Unlike the old "collect the whole tree, then enqueue" behaviour, the
+    // first files are queued as soon as they are discovered (micro-batches
+    // of 64 files / 150 ms), so workers start transferring while the walk
+    // is still listing the rest -- critical for big remote trees where LIST
+    // round-trips used to leave the queue idle for minutes. The call itself
+    // stays synchronous (returns after the walk finishes), so waitAll() and
+    // the CLI keep their old meaning.
+    //
+    // Returns every job id; empty + *error on a hard walk failure or an
+    // emergency stop. Events fire exactly like plain enqueue() jobs.
+    std::vector<std::uint64_t> enqueueTree(
+        TransferRequest rootTemplate,
+        std::string* error = nullptr,
+        TreeEnqueueProgress onProgress = {});
 
     // Queued job: dropped before it starts. Running job: flips the
     // control flag; the backend aborts at its next chunk boundary.
@@ -224,6 +282,14 @@ public:
 
     bool pause(std::uint64_t jobId);    // running job parks between chunks
     bool resume(std::uint64_t jobId);
+
+    // Change the scheduling priority of a job that is still waiting. The
+    // waiting queue is re-sorted immediately: priority descending, then
+    // job id ascending (the id is the original enqueue sequence, so equal
+    // priorities stay FIFO even after repeated changes). Running jobs are
+    // left untouched and return false. Emits PriorityChanged on success.
+    bool setPriority(std::uint64_t jobId, TransferPriority priority);
+    TransferPriority priority(std::uint64_t jobId) const;
 
     // True while a job's pause flag is set (the backend parks between
     // chunks; the job is still Running until it observes the flag). The
@@ -264,6 +330,9 @@ private:
     struct Job {
         std::uint64_t id = 0;
         TransferRequest req;
+        // Guarded by mu_. Only queued jobs may be changed; once popJob()
+        // marks a job Running its priority is immutable.
+        TransferPriority priority = TransferPriority::Medium;
         // Atomic: written by the worker (Running -> terminal) without mu_,
         // read by control/retry paths from other threads.
         std::atomic<TransferState> state{TransferState::Queued};
@@ -271,7 +340,7 @@ private:
     };
 
     void workerLoop(int workerIndex);
-    void runJob(Job* job);
+    void runJob(Job* job, int workerIndex);
     // Directory-archive pipeline: pack a folder into one zstd tar, transfer
     // it, and extract on the far side (see TransferRequest::dirArchive).
     // Emits the Started/Progress/Finished events itself.
@@ -283,6 +352,30 @@ private:
     // completed work (and its credentials) does not accumulate forever.
     // The cache keeps the last kDoneCache jobs available for retry().
     void retireJob(std::shared_ptr<Job> job);
+
+    // ---- FTP control-connection reuse ------------------------------------
+    // One long-lived FtpSession per worker. The old code opened (TCP +
+    // USER/PASS + PWD) a brand new connection for EVERY file: a 3,000-file
+    // folder upload turned into 3,000 handshakes and tripped the per-IP
+    // connection / login-rate limits of shared hosting FTP servers, which
+    // is exactly what "Connection timed out after 10001 ms" and
+    // "upload: Timeout was reached" look like.
+    struct FtpSlot {
+        std::unique_ptr<FtpSession> session;
+        std::string endpointKey;   // host:port|user|tls|initialPath|encoding
+    };
+    std::vector<FtpSlot> ftpSlots_;   // fixed size, indexed by workerIndex
+    FtpResult ftpSessionFor(int workerIndex, const FtpOptions& opt,
+                            FtpSession** out);
+    void releaseFtpSession(int workerIndex);
+    void clearRemoteDirCache();
+
+    // Remote parent directories already created (or known to exist) in this
+    // queue's lifetime. Keyed by endpoint-scope|path so a folder upload of
+    // thousands of files issues each MKD at most once instead of once per
+    // file per path segment.
+    mutable std::mutex remoteDirMu_;
+    std::unordered_set<std::string> remoteDirsReady_;
 
     mutable std::mutex mu_;
     std::condition_variable cvPop_;    // wakes workers

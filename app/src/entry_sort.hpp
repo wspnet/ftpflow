@@ -27,8 +27,11 @@ constexpr int kDirFirstSortRole = Qt::UserRole + 1;
 // sort column or direction: 0 = synthetic ".." row, 1 = folder, 2 = file.
 constexpr int kEntryKindRole = Qt::UserRole + 2;
 
+// "Folders first" for the initial listing order. Symlinks whose target is a
+// plain file stay with the files; folder links and unresolved links (FTP)
+// join the folder group, matching kEntryKindRole and the shortcut icon.
 inline bool isDirEntry(const Entry& e) {
-    return e.type == EntryType::Directory;
+    return isFolderLike(e);
 }
 
 // Stable sort: directories before files, then by name ascending.
@@ -57,6 +60,19 @@ inline Entry parentEntry() {
 // without any OS shell dependency.
 inline QString fileTypeText(const Entry& e) {
     if (e.type == EntryType::Directory) return QStringLiteral("文件夹");
+    if (e.type == EntryType::Symlink) {
+        switch (e.linkKind) {
+            case LinkTargetKind::Directory:
+                return QStringLiteral("快捷方式（文件夹）");
+            case LinkTargetKind::File:
+                return QStringLiteral("快捷方式（文件）");
+            default:
+                return QStringLiteral("快捷方式");
+        }
+    }
+    // Linux special files (char/block devices, sockets, FIFOs) have no
+    // meaningful extension; show "文件" instead of a bogus "NULL 文件".
+    if (e.type == EntryType::Other) return QStringLiteral("文件");
     const std::size_t dot = e.name.find_last_of('.');
     if (dot == std::string::npos || dot == 0 ||
         dot + 1 >= e.name.size())
