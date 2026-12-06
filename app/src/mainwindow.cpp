@@ -2749,6 +2749,34 @@ void MainWindow::enqueueLocalToRemote(const QStringList& localPaths) {
     // through the existing background tree walk.
     std::vector<TransferRequest> fileReqs;
     fileReqs.reserve(localPaths.size());
+    // Collect the selected folders up front so multiple sibling folders can
+    // be confirmed in ONE dialog (each is packed into its own archive and
+    // auto-extracted on the remote), instead of prompting once per folder.
+    const bool canAutoExtract = ci.isSftp;
+    QStringList selectedDirs;
+    bool wantArchiveAll = false;
+    if (canAutoExtract) {
+        for (const QString& localPath : localPaths) {
+            const QFileInfo fi(localPath);
+            if (fi.exists() && fi.isDir())
+                selectedDirs << localPath;
+        }
+        if (!selectedDirs.isEmpty()) {
+            QStringList names;
+            for (const QString& d : selectedDirs)
+                names << baseName(d.toStdString()).c_str();
+            const QString prompt =
+                QString("已选择 %1 个文件夹：\n%2\n\n"
+                        "每个文件夹将分别打包成单个压缩包上传，"
+                        "到达远端后各自自动解压还原。是否压缩传输？")
+                    .arg(selectedDirs.size())
+                    .arg(names.join(QStringLiteral("、")));
+            wantArchiveAll =
+                QMessageBox::question(this, "压缩传输", prompt,
+                    QMessageBox::Yes | QMessageBox::No,
+                    QMessageBox::Yes) == QMessageBox::Yes;
+        }
+    }
     for (const QString& localPath : localPaths) {
         const QFileInfo fi(localPath);
         if (!fi.exists()) continue;
@@ -2777,10 +2805,7 @@ void MainWindow::enqueueLocalToRemote(const QStringList& localPaths) {
             // remote" only when the backend can unpack it (SFTP via exec).
             // FTP has no execution channel, so packing would just leave an
             // un-extractable archive — route it to per-file transfer instead.
-            const bool canAutoExtract = req.protocol == BackendKind::Sftp;
-            const bool archive =
-                canAutoExtract && askFolderArchive(fi.absoluteFilePath());
-            if (archive) {
+            if (canAutoExtract && wantArchiveAll) {
                 req.dirArchive = true;
                 fileReqs.push_back(std::move(req));
             } else {
