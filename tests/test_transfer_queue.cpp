@@ -15,8 +15,10 @@
 #include <ws2tcpip.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <sys/stat.h>
 #include <thread>
@@ -819,6 +821,170 @@ int main() {
         const std::vector<std::uint64_t> expected{
             ids[1], ids[4], ids[3], ids[5], ids[2], ids[6], ids[0]};
         CHECK(startedIds == expected);
+    }
+
+    // ---- SSH handshake storm regression ---------------------------------
+    // Real failure: recursive SFTP uploads produced a fresh SSH handshake
+    // per file. A low sshd MaxStartups then answered later connections with
+    // no banner ("sftp open: handshake: Failed getting banner"), and the
+    // browser's opendir timed out as well. Verify the global cap and that
+    // only transport/banner faults are retried.
+    {
+        using namespace ftpflow;
+        const unsigned oldLimit = sshHandshakeLimit();
+        setSshHandshakeLimit(1);
+        SshHandshakeLease first;
+        CHECK(sshHandshakesInFlight() == 1);
+        std::atomic<bool> acquired{false};
+        std::thread waiter([&] {
+            SshHandshakeLease second;
+            acquired.store(true);
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        CHECK(!acquired.load());
+        first.release();
+        waiter.join();
+        CHECK(acquired.load());
+        CHECK(sshHandshakesInFlight() == 0);
+        setSshHandshakeLimit(oldLimit);
+
+        CHECK(isTransientSftpError({SftpStatus::HandshakeFailed,
+            "handshake: Failed getting banner"}));
+        CHECK(isTransientSftpError({SftpStatus::IoError,
+            "opendir aotcms9: Timeout waiting for status message"}));
+        CHECK(isTransientSftpError({SftpStatus::SftpFailed,
+            "SFTP handshake timed out"}));
+        CHECK(isTransientSftpError({SftpStatus::ConnectFailed,
+            "connect failed: host:22"}));
+        CHECK(isTransientSftpError({SftpStatus::UploadFailed,
+            "socket disconnect", -13}));
+        CHECK(!isTransientSftpError({SftpStatus::SftpFailed,
+            "SFTP startup command produced no response (check --sftp-cmd)"}));
+        CHECK(!isTransientSftpError({SftpStatus::IoError,
+            "permission denied"}));
+        CHECK(!isTransientSftpError({SftpStatus::AuthFailed,
+            "auth: authentication failed"}));
+        CHECK(!isTransientSftpError({SftpStatus::HostKeyRejected,
+            "unknown host key"}));
+        CHECK(!isTransientSftpError({SftpStatus::NotFound,
+            "no such file"}));
+        CHECK(!isTransientSftpError({SftpStatus::Canceled,
+            "canceled"}));
+        CHECK(!isTransientSftpError({SftpStatus::EngineUnavailable,
+            "built without libssh2"}));
+
+        CHECK(isTransientSshError({SshStatus::HandshakeFailed,
+            "handshake: Failed getting banner"}));
+        CHECK(isTransientSshError({SshStatus::IoError,
+            "socket disconnect", -13}));
+        CHECK(!isTransientSshError({SshStatus::IoError,
+            "remote exit 127: bash: zstd: command not found"}));
+        CHECK(!isTransientSshError({SshStatus::AuthFailed,
+            "auth: authentication failed"}));
+        CHECK(!isTransientSshError({SshStatus::HostKeyRejected,
+            "unknown host key"}));
+        CHECK(!isTransientSshError({SshStatus::Canceled,
+            "canceled"}));
+
+        // End-to-end retry check: a local TCP server accepts each connection
+        // and closes it without an SSH banner. A Store upload must make at
+        // most three handshakes, surface two retry notes, and explain the
+        // server-side connection limit in its final error.
+        WSADATA wsa{};
+        const int wsaOk = WSAStartup(MAKEWORD(2, 2), &wsa);
+        CHECK(wsaOk == 0);
+        if (wsaOk == 0) {
+            SOCKET listener = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            CHECK(listener != INVALID_SOCKET);
+            if (listener != INVALID_SOCKET) {
+                sockaddr_in addr{};
+                addr.sin_family = AF_INET;
+                addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                addr.sin_port = 0;
+                const bool bound = bind(listener,
+                    reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0 &&
+                    listen(listener, 8) == 0;
+                CHECK(bound);
+                if (bound) {
+                    int addrLen = sizeof(addr);
+                    getsockname(listener, reinterpret_cast<sockaddr*>(&addr),
+                                &addrLen);
+                    const unsigned short port = ntohs(addr.sin_port);
+                    u_long nonblocking = 1;
+                    ioctlsocket(listener, FIONBIO, &nonblocking);
+
+                    std::atomic<bool> stop{false};
+                    std::atomic<int> accepts{0};
+                    std::thread acceptor([&] {
+                        while (!stop.load()) {
+                            fd_set readSet;
+                            FD_ZERO(&readSet);
+                            FD_SET(listener, &readSet);
+                            timeval tv{0, 100000};
+                            if (select(0, &readSet, nullptr, nullptr, &tv) <= 0)
+                                continue;
+                            for (;;) {
+                                SOCKET client = accept(listener, nullptr, nullptr);
+                                if (client == INVALID_SOCKET) break;
+                                ++accepts;
+                                closesocket(client);   // no SSH banner
+                            }
+                        }
+                    });
+
+                    std::atomic<int> retryNotes{0};
+                    std::string finalError;
+                    std::mutex finalMu;
+                    {
+                        TransferQueue q(1, 50);
+                        q.setEventCallback([&](const TransferEvent& e) {
+                            if (e.kind == TransferEvent::Kind::Progress &&
+                                e.note.find("正在重试") != std::string::npos)
+                                ++retryNotes;
+                            if (e.kind == TransferEvent::Kind::Finished) {
+                                std::lock_guard<std::mutex> lk(finalMu);
+                                finalError = e.error;
+                            }
+                        });
+                        TransferRequest req;
+                        req.protocol = BackendKind::Sftp;
+                        req.direction = TransferDirection::Upload;
+                        req.mode = TransferMode::Store;
+                        req.autoDecide = false;
+                        req.conflict = ConflictPolicy::Overwrite;
+                        req.localPath = "C:/does-not-matter-sftp-banner.bin";
+                        req.remotePath = "/sftp-banner-test.bin";
+                        req.ssh.host = "127.0.0.1";
+                        req.ssh.port = port;
+                        req.ssh.user = "probe";
+                        req.ssh.password = "probe";
+                        req.ensureRemoteDir = false;
+                        req.resume = false;
+                        req.ftzArchive = false;
+                        req.dirArchive = false;
+                        q.enqueue(std::move(req));
+                        q.waitAll();
+                    }
+                    stop.store(true);
+                    acceptor.join();
+                    closesocket(listener);
+
+                    CHECK(accepts.load() == 3);
+                    CHECK(retryNotes.load() == 2);
+                    std::string low = finalError;
+                    for (char& c : low)
+                        if (c >= 'A' && c <= 'Z')
+                            c = static_cast<char>(c - 'A' + 'a');
+                    CHECK(low.find("banner") != std::string::npos ||
+                          low.find("handshake") != std::string::npos);
+                    CHECK(finalError.find("并发数") != std::string::npos);
+                } else {
+                    closesocket(listener);
+                }
+            }
+            WSACleanup();
+        }
     }
 
     std::printf("%d checks, %d failed\n", g_checks, g_failed);

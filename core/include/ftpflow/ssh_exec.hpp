@@ -47,6 +47,31 @@ enum class HostKeyPolicy : std::uint8_t {
     AcceptNew, // trust-on-first-use: unknown keys are accepted and reported
 };
 
+// A process-wide lease for the connect -> SSH banner -> auth phase. Servers
+// with a low sshd MaxStartups (or fail2ban/login throttling) answer a burst
+// of new connections with a TCP accept followed by no SSH banner; libssh2
+// then reports "Failed getting banner". Two batch workers plus the file
+// browser's reconnect can otherwise keep the server in that state forever.
+//
+// The lease is released as soon as authentication succeeds, so established
+// SFTP/exec sessions still transfer in parallel. New handshakes are also
+// spaced slightly apart to avoid a synchronized reconnect burst.
+class SshHandshakeLease {
+public:
+    SshHandshakeLease();
+    ~SshHandshakeLease();
+    SshHandshakeLease(const SshHandshakeLease&) = delete;
+    SshHandshakeLease& operator=(const SshHandshakeLease&) = delete;
+    void release();
+
+private:
+    bool held_ = true;
+};
+
+void setSshHandshakeLimit(unsigned limit);
+unsigned sshHandshakeLimit();
+unsigned sshHandshakesInFlight();
+
 struct SshEndpoint {
     std::string host;
     std::uint16_t port = 22;

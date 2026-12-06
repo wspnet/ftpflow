@@ -6,7 +6,9 @@
 #include "ftpflow/ssh_exec.hpp"
 
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
+#include <mutex>
 
 #if defined(FTPFLOW_HAVE_LIBSSH2)
 #include <winsock2.h>
@@ -17,6 +19,68 @@
 #endif
 
 namespace ftpflow {
+
+namespace {
+
+constexpr auto kSshHandshakeSpacing = std::chrono::milliseconds(120);
+std::mutex gSshHandshakeMu;
+std::condition_variable gSshHandshakeCv;
+unsigned gSshHandshakeLimit = 2;
+unsigned gSshHandshakeInFlight = 0;
+std::chrono::steady_clock::time_point gNextSshHandshake;
+
+}  // namespace
+
+void setSshHandshakeLimit(unsigned limit) {
+    if (limit == 0) limit = 1;
+    if (limit > 64) limit = 64;
+    {
+        std::lock_guard<std::mutex> lk(gSshHandshakeMu);
+        gSshHandshakeLimit = limit;
+    }
+    gSshHandshakeCv.notify_all();
+}
+
+unsigned sshHandshakeLimit() {
+    std::lock_guard<std::mutex> lk(gSshHandshakeMu);
+    return gSshHandshakeLimit;
+}
+
+unsigned sshHandshakesInFlight() {
+    std::lock_guard<std::mutex> lk(gSshHandshakeMu);
+    return gSshHandshakeInFlight;
+}
+
+SshHandshakeLease::SshHandshakeLease() {
+    std::unique_lock<std::mutex> lk(gSshHandshakeMu);
+    for (;;) {
+        gSshHandshakeCv.wait(lk, [] {
+            return gSshHandshakeInFlight < gSshHandshakeLimit;
+        });
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= gNextSshHandshake) {
+            ++gSshHandshakeInFlight;
+            gNextSshHandshake = now + kSshHandshakeSpacing;
+            return;
+        }
+        // Timed wait without a predicate: after waking, re-check both the
+        // concurrency cap and the spacing deadline. Only one waiting thread
+        // gets the next slot; the others go back to sleep.
+        gSshHandshakeCv.wait_until(lk, gNextSshHandshake);
+    }
+}
+
+void SshHandshakeLease::release() {
+    if (!held_) return;
+    held_ = false;
+    {
+        std::lock_guard<std::mutex> lk(gSshHandshakeMu);
+        if (gSshHandshakeInFlight > 0) --gSshHandshakeInFlight;
+    }
+    gSshHandshakeCv.notify_all();
+}
+
+SshHandshakeLease::~SshHandshakeLease() { release(); }
 
 #if defined(FTPFLOW_HAVE_LIBSSH2)
 
@@ -96,6 +160,7 @@ SshResult SshExec::connectSession(
         std::string* acceptedHostKeyHex) {
     if (impl_ == nullptr) impl_ = new Impl();
     close();
+    SshHandshakeLease handshakeLease;
 
     addrinfo hints{};
     hints.ai_family = AF_UNSPEC;
@@ -124,8 +189,18 @@ SshResult SshExec::connectSession(
     libssh2_session_set_blocking(impl_->session, 0);
 
     int rc = 0;
+    // Bound the banner exchange. A throttled sshd can accept the TCP
+    // connection and then stay silent; without a deadline libssh2 keeps
+    // returning EAGAIN forever and the UI appears frozen.
+    const auto bannerDeadline = std::chrono::steady_clock::now() +
+                                std::chrono::seconds(20);
     while ((rc = libssh2_session_handshake(impl_->session, (int)impl_->sock))
            == LIBSSH2_ERROR_EAGAIN) {
+        if (std::chrono::steady_clock::now() >= bannerDeadline) {
+            close();
+            return {SshStatus::HandshakeFailed,
+                    "handshake timed out waiting for SSH banner"};
+        }
         waitSocket(impl_->sock, true, 5000);
     }
     if (rc != 0) {
@@ -179,6 +254,9 @@ SshResult SshExec::connectSession(
         close();
         return r;
     }
+    // Authenticated: this TCP connection no longer consumes an sshd
+    // MaxStartups slot. Let the next waiting handshake proceed.
+    handshakeLease.release();
 
     while ((impl_->channel = libssh2_channel_open_session(impl_->session))
            == nullptr && libssh2_session_last_errno(impl_->session) == LIBSSH2_ERROR_EAGAIN) {

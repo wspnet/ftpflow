@@ -57,6 +57,34 @@ std::wstring toWide(const std::string& s) {
     return w;
 }
 
+std::string asciiLower(std::string s) {
+    for (char& c : s)
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    return s;
+}
+
+// A cached SFTP session must never retain a progress callback that captures
+// a finished job's stack frame. `reset()` also makes it safe to release the
+// session object before this scope ends.
+struct SftpProgressScope {
+    SftpSession* session = nullptr;
+    ~SftpProgressScope() { reset(); }
+    void reset() {
+        if (session) session->setProgressCallback(nullptr);
+        session = nullptr;
+    }
+};
+
+bool sameSshEndpoint(const SshEndpoint& a, const SshEndpoint& b,
+                     const std::vector<std::string>& ta,
+                     const std::vector<std::string>& tb) {
+    return a.host == b.host && a.port == b.port && a.user == b.user &&
+           a.password == b.password &&
+           a.privateKeyPem == b.privateKeyPem &&
+           a.privateKeyPassphrase == b.privateKeyPassphrase &&
+           a.sftpCommand == b.sftpCommand && ta == tb;
+}
+
 // Defined in the directory-archive section below (same unnamed namespace,
 // just a later block). One-shot remote capability probe, cached per host
 // for the process lifetime. Declared here so runJob() can downgrade a
@@ -368,9 +396,7 @@ bool isTransientFtpError(const FtpResult& r) {
 
     // Fallback for results built without a curl code and for future libcurl
     // wordings: ASCII-lowercase substring match (case-insensitive).
-    std::string m = r.message;
-    for (char& c : m)
-        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    const std::string m = asciiLower(r.message);
     return m.find("timeout") != std::string::npos ||
            m.find("timed out") != std::string::npos ||
            m.find("couldn't connect") != std::string::npos ||
@@ -381,6 +407,73 @@ bool isTransientFtpError(const FtpResult& r) {
            m.find("send failure") != std::string::npos ||
            m.find("response timeout") != std::string::npos ||
            m.find("partial file") != std::string::npos;
+}
+
+// libssh2 transport-level errors (socket disconnect/send/recv/timeout).
+// These numeric values come from libssh2.h; keeping them here avoids making
+// every translation unit that uses core depend on the libssh2 headers.
+bool isTransportLibssh2Error(int code) {
+    return code == -13 ||  // LIBSSH2_ERROR_SOCKET_DISCONNECT
+           code == -7  ||  // LIBSSH2_ERROR_SOCKET_SEND
+           code == -43 ||  // LIBSSH2_ERROR_SOCKET_RECV
+           code == -30;    // LIBSSH2_ERROR_SOCKET_TIMEOUT
+}
+
+bool hasTransientTransportWording(const std::string& message) {
+    const std::string m = asciiLower(message);
+    // A wrong custom SFTP startup command is a configuration error, not a
+    // network fault. Retrying it only creates more handshakes.
+    if (m.find("check --sftp-cmd") != std::string::npos) return false;
+    return m.find("failed getting banner") != std::string::npos ||
+           m.find("banner") != std::string::npos ||
+           m.find("timeout") != std::string::npos ||
+           m.find("timed out") != std::string::npos ||
+           m.find("status message") != std::string::npos ||
+           m.find("socket") != std::string::npos ||
+           m.find("connection reset") != std::string::npos ||
+           m.find("connection refused") != std::string::npos ||
+           m.find("connection lost") != std::string::npos ||
+           m.find("disconnect") != std::string::npos ||
+           m.find("recv failure") != std::string::npos ||
+           m.find("send failure") != std::string::npos ||
+           m.find("failed to connect") != std::string::npos ||
+           m.find("couldn't connect") != std::string::npos ||
+           m.find("session not open") != std::string::npos;
+}
+
+bool isTransientSftpError(const SftpResult& r) {
+    if (r.ok() || r.status == SftpStatus::Canceled) return false;
+    switch (r.status) {
+        case SftpStatus::EngineUnavailable:
+        case SftpStatus::HostKeyRejected:
+        case SftpStatus::AuthFailed:
+        case SftpStatus::NotFound:
+            return false;
+        case SftpStatus::ConnectFailed:
+        case SftpStatus::HandshakeFailed:
+            return true;
+        default:
+            break;
+    }
+    return isTransportLibssh2Error(r.libssh2Errno) ||
+           hasTransientTransportWording(r.message);
+}
+
+bool isTransientSshError(const SshResult& r) {
+    if (r.ok() || r.status == SshStatus::Canceled) return false;
+    switch (r.status) {
+        case SshStatus::EngineUnavailable:
+        case SshStatus::HostKeyRejected:
+        case SshStatus::AuthFailed:
+            return false;
+        case SshStatus::ConnectFailed:
+        case SshStatus::HandshakeFailed:
+            return true;
+        default:
+            break;
+    }
+    return isTransportLibssh2Error(r.libssh2Errno) ||
+           hasTransientTransportWording(r.message);
 }
 
 void throttle(const TransferControl* ctl, std::uint64_t bytes) {
@@ -422,6 +515,7 @@ TransferQueue::TransferQueue(unsigned workers, int progressMinIntervalMs)
     // Fixed-size slots: each worker touches only its own index, so no lock
     // is needed and the vector never reallocates while workers are running.
     ftpSlots_.resize(64);
+    sftpSlots_.resize(64);
     for (unsigned i = 0; i < workers; ++i) {
         workers_.emplace_back([this, i] { workerLoop(static_cast<int>(i)); });
     }
@@ -464,6 +558,70 @@ void TransferQueue::releaseFtpSession(int workerIndex) {
     FtpSlot& slot = ftpSlots_[static_cast<std::size_t>(workerIndex)];
     slot.session.reset();
     slot.endpointKey.clear();
+}
+
+SftpResult TransferQueue::sftpSessionFor(
+        int workerIndex, const SshEndpoint& ep,
+        const std::vector<std::string>& trusted, HostKeyPolicy policy,
+        const TransferControl* ctl, int maxOpenAttempts,
+        const std::function<void(int, int)>& onRetry,
+        SftpSession** out) {
+    if (out) *out = nullptr;
+    if (workerIndex < 0 ||
+        workerIndex >= static_cast<int>(sftpSlots_.size()))
+        return {SftpStatus::IoError, "invalid sftp worker index"};
+    if (maxOpenAttempts < 1) maxOpenAttempts = 1;
+    if (maxOpenAttempts > 5) maxOpenAttempts = 5;
+
+    SftpSlot& slot = sftpSlots_[static_cast<std::size_t>(workerIndex)];
+    if (slot.session && slot.policy == policy &&
+        sameSshEndpoint(slot.endpoint, ep, slot.trustedHostKeyHex, trusted) &&
+        slot.session->isOpen() && !slot.session->connectionLost()) {
+        // Never carry a callback from the previous job into the next one.
+        slot.session->setProgressCallback(nullptr);
+        if (out) *out = slot.session.get();
+        return {};
+    }
+    slot.session.reset();   // close a half-dead or mismatched session
+
+    SftpResult last{SftpStatus::IoError, "sftp open did not run"};
+    for (int attempt = 0; attempt < maxOpenAttempts; ++attempt) {
+        if (stopping_.load(std::memory_order_relaxed) ||
+            (ctl && ctl->cancel.load(std::memory_order_relaxed)))
+            return {SftpStatus::Canceled, "canceled"};
+        auto fresh = std::make_unique<SftpSession>(policy);
+        std::string acceptedKey;   // TOFU is handled by the GUI connection
+        last = fresh->open(ep, trusted, &acceptedKey);
+        if (last.ok()) {
+            slot.endpoint = ep;
+            slot.trustedHostKeyHex = trusted;
+            slot.policy = policy;
+            slot.session = std::move(fresh);
+            if (out) *out = slot.session.get();
+            return {};
+        }
+        if (!isTransientSftpError(last) ||
+            attempt + 1 >= maxOpenAttempts) break;
+        if (onRetry) onRetry(attempt, maxOpenAttempts - 1);
+        TransferControl dummyCtl;
+        const int delayMs = 900 + attempt * 1600;   // 0.9 s, 2.5 s
+        if (!waitRetryMs(delayMs, stopping_, ctl ? *ctl : dummyCtl))
+            return {SftpStatus::Canceled, "canceled during sftp retry"};
+    }
+    slot.endpoint = SshEndpoint{};
+    slot.trustedHostKeyHex.clear();
+    return last;
+}
+
+void TransferQueue::releaseSftpSession(int workerIndex) {
+    if (workerIndex < 0 ||
+        workerIndex >= static_cast<int>(sftpSlots_.size())) return;
+    SftpSlot& slot = sftpSlots_[static_cast<std::size_t>(workerIndex)];
+    // Callers clear any progress callback BEFORE getting here; resetting the
+    // object then destroys no stack-capturing std::function.
+    slot.session.reset();
+    slot.endpoint = SshEndpoint{};
+    slot.trustedHostKeyHex.clear();
 }
 
 void TransferQueue::clearRemoteDirCache() {
@@ -963,6 +1121,13 @@ void TransferQueue::shutdown() {
         if (t.joinable()) t.join();
     }
     workers_.clear();
+    // Workers are gone: close cached control connections now. No progress
+    // callback can still be in use after join().
+    for (auto& slot : ftpSlots_) slot.session.reset();
+    for (auto& slot : sftpSlots_) {
+        if (slot.session) slot.session->setProgressCallback(nullptr);
+        slot.session.reset();
+    }
     // Drop every retained job (and its credentials) at teardown.
     {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1209,7 +1374,7 @@ void TransferQueue::runJob(Job* job, int workerIndex) {
     // Directory archive is its own pipeline (pack -> transfer -> extract);
     // it emits its own progress and terminal events and returns early.
     if (req.dirArchive) {
-        runDirArchiveJob(job, ev);
+        runDirArchiveJob(job, ev, workerIndex);
         return;
     }
 
@@ -1321,32 +1486,89 @@ void TransferQueue::runJob(Job* job, int workerIndex) {
         emitProgress();
     };
 
+    // A transient SSH/SFTP failure must not look like a frozen queue. Emit
+    // a Running progress event with a short human-readable note before each
+    // backoff; the GUI already renders `TransferEvent::note` on the row.
+    auto emitRetryNote = [&](const std::string& what, int attempt,
+                             int maxRetries) {
+        TransferEvent pe;
+        pe.jobId = job->id;
+        pe.kind = TransferEvent::Kind::Progress;
+        pe.state = TransferState::Running;
+        pe.mode = mode;
+        pe.progress = tp;
+        pe.localPath = req.localPath;
+        pe.remotePath = req.remotePath;
+        pe.direction = req.direction;
+        pe.note = what + "，正在重试 (" +
+                  std::to_string(attempt + 1) + "/" +
+                  std::to_string(maxRetries) + ")…";
+        emitEvent(pe);
+    };
+
     if (mode == TransferMode::Ftz1 && req.protocol == BackendKind::Ftp) {
         error = "ftz archive requires an sftp/ssh endpoint";
         finalState = TransferState::Failed;
     } else if (mode == TransferMode::Ftz1) {
         // ---- FTZ1 container pipeline (SFTP endpoints, both ways) --------
-        SftpSession sftp(hkPolicy);
-        std::string acceptedKey;
-        SftpResult r = sftp.open(req.ssh, req.trustedHostKeyHex, &acceptedKey);
+        // Reuse the worker's authenticated session instead of performing a
+        // fresh SSH handshake for every container.
+        SftpSession* sftp = nullptr;
+        auto openRetry = [&](int attempt, int maxRetries) {
+            emitRetryNote("SSH/SFTP 连接失败", attempt, maxRetries);
+        };
+        SftpResult r = sftpSessionFor(workerIndex, req.ssh,
+                                      req.trustedHostKeyHex, hkPolicy,
+                                      &job->ctl, 3, openRetry, &sftp);
         if (!r.ok()) {
             error = std::string("sftp open: ") + r.message;
-            finalState = TransferState::Failed;
-        } else if (req.direction == TransferDirection::Upload) {
-            // local -> container -> remotePath + ".ftz1"
-            const std::string container = req.localPath + ".ftz1.part";
-            FtzInfo info;
-            const FtzStatus fs = ftzWrite(req.localPath, container, 8,
-                                          req.zstdLevel, &info);
-            if (fs != FtzStatus::Ok) {
-                error = std::string("ftzWrite: ") + ftzStatusName(fs);
-                finalState = TransferState::Failed;
+            finalState = r.status == SftpStatus::Canceled
+                ? TransferState::Canceled : TransferState::Failed;
+        } else {
+            SftpProgressScope progressScope{sftp};
+            if (req.direction == TransferDirection::Upload) {
+                // local -> container -> remotePath + ".ftz1"
+                const std::string container = req.localPath + ".ftz1.part";
+                FtzInfo info;
+                const FtzStatus fs = ftzWrite(req.localPath, container, 8,
+                                              req.zstdLevel, &info);
+                if (fs != FtzStatus::Ok) {
+                    error = std::string("ftzWrite: ") + ftzStatusName(fs);
+                    finalState = TransferState::Failed;
+                } else {
+                    const std::uint64_t containerSize = localFileSize(container);
+                    tp.compressionRatio = info.originalSize > 0
+                        ? (double)containerSize / (double)info.originalSize
+                        : 1.0;
+                    sftp->setProgressCallback(
+                        [&](std::uint64_t moved, std::uint64_t total) {
+                            tp.bytesMoved = moved;
+                            tp.bytesTotal = total;
+                            tp.bytesOnWire = moved;
+                            emitProgress();
+                        });
+                    std::uint64_t moved = 0;
+                    SftpResult tr = sftp->upload(container,
+                        req.remotePath + ".ftz1", 0, &moved, &job->ctl);
+                    std::remove(container.c_str());
+                    if (tr.status == SftpStatus::Canceled) {
+                        finalState = TransferState::Canceled;
+                    } else if (!tr.ok()) {
+                        error = tr.message;
+                        finalState = TransferState::Failed;
+                        if (isTransientSftpError(tr)) {
+                            progressScope.reset();
+                            releaseSftpSession(workerIndex);
+                        }
+                    } else {
+                        tp.bytesMoved = tp.bytesTotal = containerSize;
+                        tp.bytesOnWire = containerSize;
+                    }
+                }
             } else {
-                const std::uint64_t containerSize = localFileSize(container);
-                tp.compressionRatio = info.originalSize > 0
-                    ? (double)containerSize / (double)info.originalSize
-                    : 1.0;
-                sftp.setProgressCallback(
+                // remotePath is the container; localPath the extraction target.
+                const std::string container = req.localPath + ".ftz1.part";
+                sftp->setProgressCallback(
                     [&](std::uint64_t moved, std::uint64_t total) {
                         tp.bytesMoved = moved;
                         tp.bytesTotal = total;
@@ -1354,56 +1576,37 @@ void TransferQueue::runJob(Job* job, int workerIndex) {
                         emitProgress();
                     });
                 std::uint64_t moved = 0;
-                SftpResult tr = sftp.upload(container, req.remotePath + ".ftz1",
-                                            0, &moved, &job->ctl);
-                std::remove(container.c_str());
+                SftpResult tr = sftp->download(req.remotePath, container, 0,
+                                               &moved, &job->ctl);
                 if (tr.status == SftpStatus::Canceled) {
                     finalState = TransferState::Canceled;
+                    std::remove(container.c_str());
                 } else if (!tr.ok()) {
                     error = tr.message;
                     finalState = TransferState::Failed;
-                } else {
-                    tp.bytesMoved = tp.bytesTotal = containerSize;
-                    tp.bytesOnWire = containerSize;
-                }
-            }
-        } else {
-            // remotePath is the container; localPath the extraction target.
-            const std::string container = req.localPath + ".ftz1.part";
-            sftp.setProgressCallback(
-                [&](std::uint64_t moved, std::uint64_t total) {
-                    tp.bytesMoved = moved;
-                    tp.bytesTotal = total;
-                    tp.bytesOnWire = moved;
-                    emitProgress();
-                });
-            std::uint64_t moved = 0;
-            SftpResult tr = sftp.download(req.remotePath, container, 0, &moved,
-                                          &job->ctl);
-            if (tr.status == SftpStatus::Canceled) {
-                finalState = TransferState::Canceled;
-                std::remove(container.c_str());
-            } else if (!tr.ok()) {
-                error = tr.message;
-                finalState = TransferState::Failed;
-                std::remove(container.c_str());
-            } else {
-                // Frame-level hash verification; corrupt frames are named.
-                std::vector<std::uint32_t> bad;
-                const FtzStatus fs = ftzExtract(container, req.localPath, &bad);
-                std::remove(container.c_str());
-                if (fs != FtzStatus::Ok) {
-                    error = std::string("ftzExtract: ") + ftzStatusName(fs);
-                    if (!bad.empty()) {
-                        error += " (bad frames";
-                        for (std::uint32_t f : bad)
-                            error += " " + std::to_string(f);
-                        error += ")";
+                    std::remove(container.c_str());
+                    if (isTransientSftpError(tr)) {
+                        progressScope.reset();
+                        releaseSftpSession(workerIndex);
                     }
-                    finalState = TransferState::Failed;
                 } else {
-                    tp.bytesMoved = tp.bytesTotal = moved;
-                    tp.bytesOnWire = moved;
+                    // Frame-level hash verification; corrupt frames are named.
+                    std::vector<std::uint32_t> bad;
+                    const FtzStatus fs = ftzExtract(container, req.localPath, &bad);
+                    std::remove(container.c_str());
+                    if (fs != FtzStatus::Ok) {
+                        error = std::string("ftzExtract: ") + ftzStatusName(fs);
+                        if (!bad.empty()) {
+                            error += " (bad frames";
+                            for (std::uint32_t f : bad)
+                                error += " " + std::to_string(f);
+                            error += ")";
+                        }
+                        finalState = TransferState::Failed;
+                    } else {
+                        tp.bytesMoved = tp.bytesTotal = moved;
+                        tp.bytesOnWire = moved;
+                    }
                 }
             }
         }
@@ -1547,73 +1750,128 @@ void TransferQueue::runJob(Job* job, int workerIndex) {
                 error += "；服务器可能限制了并发连接数，请把「并发数」调到 2 后重试";
         }
     } else if (mode == TransferMode::Store) {
-        // SFTP: reuse this worker's session when the endpoint matches.
-        // (workerLoop owns the cache; for simplicity we re-open per job here
-        // -- session caching arrives with the GUI connection manager.)
-        SftpSession sftp(hkPolicy);
-        std::string acceptedKey;
-        SftpResult r = sftp.open(req.ssh, req.trustedHostKeyHex, &acceptedKey);
-        if (!r.ok()) {
-            error = std::string("sftp open: ") + r.message;
-            finalState = TransferState::Failed;
-        } else {
+        // One authenticated SFTP session per worker, reused across files.
+        // A fresh handshake per file was the direct cause of
+        // "sftp open: handshake: Failed getting banner" on hosts whose sshd
+        // MaxStartups/login throttling rejects connection bursts. The global
+        // handshake lease in ssh_exec.cpp also covers the GUI's own session.
+        constexpr int kMaxSftpAttempts = 3;
+        int attemptsMade = 0;
+        for (int attempt = 0; attempt < kMaxSftpAttempts; ++attempt) {
+            attemptsMade = attempt + 1;
+            if (stopping_.load(std::memory_order_relaxed) ||
+                job->ctl.cancel.load(std::memory_order_relaxed)) {
+                finalState = TransferState::Canceled;
+                break;
+            }
+
+            SftpSession* sftp = nullptr;
+            const SftpResult openRes = sftpSessionFor(
+                workerIndex, req.ssh, req.trustedHostKeyHex, hkPolicy,
+                &job->ctl, 1, {}, &sftp);
+            if (!openRes.ok()) {
+                error = std::string("sftp open: ") + openRes.message;
+                if (isTransientSftpError(openRes) &&
+                    attempt + 1 < kMaxSftpAttempts) {
+                    releaseSftpSession(workerIndex);
+                    emitRetryNote("SSH/SFTP 握手失败", attempt,
+                                  kMaxSftpAttempts - 1);
+                    // Longer than FTP's backoff: sshd throttling needs time
+                    // to drain unauthenticated connection slots.
+                    if (waitRetryMs(1200 + attempt * 1800, stopping_,
+                                    job->ctl)) continue;
+                    finalState = TransferState::Canceled;
+                    break;
+                }
+                finalState = openRes.status == SftpStatus::Canceled
+                    ? TransferState::Canceled : TransferState::Failed;
+                break;
+            }
+
+            SftpProgressScope progressScope{sftp};
             if (req.direction == TransferDirection::Upload &&
                 req.ensureRemoteDir) {
-                ensureRemoteDirSftp(sftp, req.remotePath, remoteDirScope(req),
-                                    remoteDirMu_, remoteDirsReady_);
+                ensureRemoteDirSftp(*sftp, req.remotePath,
+                                    remoteDirScope(req), remoteDirMu_,
+                                    remoteDirsReady_);
             }
+            resumePrefix = 0;
             if (req.resume) {
                 if (req.direction == TransferDirection::Upload) {
                     std::uint64_t remoteSize = 0;
-                    if (sftp.size(req.remotePath, &remoteSize).ok())
+                    if (sftp->size(req.remotePath, &remoteSize).ok())
                         resumePrefix = remoteSize;
                 } else {
                     resumePrefix = localFileSize(req.localPath);
                 }
             }
-            sftp.setProgressCallback(
+            sftp->setProgressCallback(
                 [&](std::uint64_t moved, std::uint64_t total) {
                     mapProgress(moved, total);
                 });
             std::uint64_t moved = 0;
             SftpResult tr = req.direction == TransferDirection::Upload
-                ? sftp.upload(req.localPath, req.remotePath, resumePrefix,
-                              &moved, &job->ctl)
-                : sftp.download(req.remotePath, req.localPath, resumePrefix,
-                                &moved, &job->ctl);
+                ? sftp->upload(req.localPath, req.remotePath, resumePrefix,
+                               &moved, &job->ctl)
+                : sftp->download(req.remotePath, req.localPath, resumePrefix,
+                                 &moved, &job->ctl);
+            progressScope.reset();   // cached session must not retain closure
             if (tr.status == SftpStatus::Canceled) {
                 finalState = TransferState::Canceled;
-            } else if (!tr.ok()) {
-                error = tr.message;
-                finalState = TransferState::Failed;
-            } else {
-                tp.bytesMoved = resumePrefix + moved;
-                tp.bytesTotal = std::max(tp.bytesTotal, tp.bytesMoved);
-                tp.bytesOnWire = tp.bytesMoved;
+                break;
             }
+            if (!tr.ok()) {
+                error = tr.message;
+                if (isTransientSftpError(tr) &&
+                    attempt + 1 < kMaxSftpAttempts) {
+                    // A dropped session must never be reused, and a partial
+                    // local download must not be appended to on the retry.
+                    if (req.direction == TransferDirection::Download)
+                        removeLocalFileUtf8(req.localPath);
+                    releaseSftpSession(workerIndex);
+                    emitRetryNote("传输中断", attempt,
+                                  kMaxSftpAttempts - 1);
+                    if (waitRetryMs(1200 + attempt * 1800, stopping_,
+                                    job->ctl)) continue;
+                    finalState = TransferState::Canceled;
+                    break;
+                }
+                finalState = TransferState::Failed;
+                break;
+            }
+            tp.bytesMoved = resumePrefix + moved;
+            tp.bytesTotal = std::max(tp.bytesTotal, tp.bytesMoved);
+            tp.bytesOnWire = tp.bytesMoved;
+            finalState = TransferState::Done;
+            break;
         }
+        if (finalState == TransferState::Failed && attemptsMade > 1)
+            error += "（已自动重试 " + std::to_string(attemptsMade - 1) +
+                     " 次仍失败）";
     } else {
         // Compress: one exec channel per job, streaming zstd. Resume stats
-        // the remote partial through SFTP and appends from that offset.
+        // the remote partial through the worker's cached SFTP session.
         const std::uint64_t localSize = localFileSize(req.localPath);
         std::uint64_t resumeFrom = 0;
         bool alreadyComplete = false;
 
-        // One SFTP helper session covers mkdir -p (recursive uploads),
-        // the resume stat, and the post-push size verification.
-        std::unique_ptr<SftpSession> sftpHelper;
+        SftpSession* helper = nullptr;
         if (req.direction == TransferDirection::Upload &&
             (req.ensureRemoteDir || req.resume)) {
-            sftpHelper = std::make_unique<SftpSession>(hkPolicy);
-            std::string hk;
-            if (sftpHelper->open(req.ssh, req.trustedHostKeyHex, &hk).ok()) {
+            auto helperRetry = [&](int attempt, int maxRetries) {
+                emitRetryNote("SSH/SFTP 连接失败", attempt, maxRetries);
+            };
+            const SftpResult hr = sftpSessionFor(
+                workerIndex, req.ssh, req.trustedHostKeyHex, hkPolicy,
+                &job->ctl, 3, helperRetry, &helper);
+            if (hr.ok()) {
                 if (req.ensureRemoteDir)
-                    ensureRemoteDirSftp(*sftpHelper, req.remotePath,
+                    ensureRemoteDirSftp(*helper, req.remotePath,
                                         remoteDirScope(req), remoteDirMu_,
                                         remoteDirsReady_);
                 if (req.resume) {
                     std::uint64_t remoteSize = 0;
-                    if (sftpHelper->size(req.remotePath, &remoteSize).ok()) {
+                    if (helper->size(req.remotePath, &remoteSize).ok()) {
                         if (remoteSize == localSize) {
                             alreadyComplete = true;
                         } else if (remoteSize < localSize) {
@@ -1621,10 +1879,12 @@ void TransferQueue::runJob(Job* job, int workerIndex) {
                         } else {
                             // Remote longer than local (stale file): restart
                             // from scratch so the -o template can truncate.
-                            sftpHelper->removeFile(req.remotePath);
+                            helper->removeFile(req.remotePath);
                         }
                     }
                 }
+            } else {
+                helper = nullptr;
             }
         }
         if (alreadyComplete) {
@@ -1644,14 +1904,39 @@ void TransferQueue::runJob(Job* job, int workerIndex) {
             return;
         }
 
-        SshExec ssh(hkPolicy);
-        std::string acceptedKey;
-        SshResult r = ssh.open(req.ssh, buildPushCommand(req, resumeFrom > 0),
-                               req.trustedHostKeyHex, &acceptedKey);
-        if (!r.ok()) {
-            error = std::string("ssh open: ") + r.message;
-            finalState = TransferState::Failed;
-        } else {
+        // An exec channel is one-shot, so this path cannot reuse a session,
+        // but the global handshake lease paces its connections. Transient
+        // banner/drop failures are retried with an interruptible backoff.
+        constexpr int kMaxExecAttempts = 3;
+        int attemptsMade = 0;
+        for (int attempt = 0; attempt < kMaxExecAttempts; ++attempt) {
+            attemptsMade = attempt + 1;
+            if (stopping_.load(std::memory_order_relaxed) ||
+                job->ctl.cancel.load(std::memory_order_relaxed)) {
+                finalState = TransferState::Canceled;
+                break;
+            }
+            SshExec ssh(hkPolicy);
+            std::string acceptedKey;
+            SshResult r = ssh.open(req.ssh,
+                buildPushCommand(req, resumeFrom > 0),
+                req.trustedHostKeyHex, &acceptedKey);
+            if (!r.ok()) {
+                error = std::string("ssh open: ") + r.message;
+                if (isTransientSshError(r) &&
+                    attempt + 1 < kMaxExecAttempts) {
+                    emitRetryNote("SSH 连接失败", attempt,
+                                  kMaxExecAttempts - 1);
+                    if (waitRetryMs(1200 + attempt * 1800, stopping_,
+                                    job->ctl)) continue;
+                    finalState = TransferState::Canceled;
+                    break;
+                }
+                finalState = r.status == SshStatus::Canceled
+                    ? TransferState::Canceled : TransferState::Failed;
+                break;
+            }
+
             SshPushOptions opts;
             opts.zstdLevel = req.zstdLevel;
             opts.control = &job->ctl;
@@ -1670,38 +1955,79 @@ void TransferQueue::runJob(Job* job, int workerIndex) {
             SshResult pr = sshPushFile(ssh, req.localPath, opts, &st);
             if (pr.status == SshStatus::Canceled) {
                 finalState = TransferState::Canceled;
-            } else if (!pr.ok()) {
+                break;
+            }
+            if (!pr.ok()) {
                 error = pr.message;
+                if (isTransientSshError(pr) &&
+                    attempt + 1 < kMaxExecAttempts) {
+                    // Re-stat the remote partial before appending again.
+                    if (req.resume && helper && helper->isOpen()) {
+                        std::uint64_t remoteSize = 0;
+                        if (helper->size(req.remotePath, &remoteSize).ok()) {
+                            if (remoteSize == localSize) {
+                                tp.bytesMoved = tp.bytesTotal = localSize;
+                                finalState = TransferState::Done;
+                                break;
+                            }
+                            if (remoteSize < localSize) resumeFrom = remoteSize;
+                            else {
+                                helper->removeFile(req.remotePath);
+                                resumeFrom = 0;
+                            }
+                        }
+                    }
+                    emitRetryNote("传输中断", attempt,
+                                  kMaxExecAttempts - 1);
+                    if (waitRetryMs(1200 + attempt * 1800, stopping_,
+                                    job->ctl)) continue;
+                    finalState = TransferState::Canceled;
+                    break;
+                }
                 finalState = TransferState::Failed;
-            } else {
-                tp.bytesMoved = resumePrefix + st.localBytes;
-                tp.bytesTotal = localSize;
-                tp.bytesOnWire = st.compressedBytes;
-                tp.compressionRatio = st.localBytes > 0
-                    ? (double)st.compressedBytes / (double)st.localBytes
-                    : 1.0;
-                // 0-byte-drift check: the remote file must now be exactly
-                // localSize bytes (upload direction only).
-                if (req.direction == TransferDirection::Upload) {
-                    std::unique_ptr<SftpSession> verify;
-                    if (sftpHelper && sftpHelper->isOpen()) {
-                        verify = std::move(sftpHelper);
-                    } else {
-                        verify = std::make_unique<SftpSession>(hkPolicy);
-                        std::string vk;
-                        verify->open(req.ssh, req.trustedHostKeyHex, &vk);
-                    }
-                    std::uint64_t remoteSize = 0;
-                    if (verify->isOpen() &&
-                        verify->size(req.remotePath, &remoteSize).ok() &&
-                        remoteSize != localSize) {
-                        error = "size mismatch after push: remote " +
-                                std::to_string(remoteSize) + " vs local " +
-                                std::to_string(localSize);
-                        finalState = TransferState::Failed;
-                    }
+                break;
+            }
+            tp.bytesMoved = resumePrefix + st.localBytes;
+            tp.bytesTotal = localSize;
+            tp.bytesOnWire = st.compressedBytes;
+            tp.compressionRatio = st.localBytes > 0
+                ? (double)st.compressedBytes / (double)st.localBytes
+                : 1.0;
+            // 0-byte-drift check: the remote file must now be exactly
+            // localSize bytes (upload direction only).
+            if (req.direction == TransferDirection::Upload) {
+                SftpSession* verify = helper;
+                if (!verify) {
+                    sftpSessionFor(workerIndex, req.ssh,
+                                   req.trustedHostKeyHex, hkPolicy,
+                                   &job->ctl, 3, {}, &verify);
+                }
+                std::uint64_t remoteSize = 0;
+                if (verify && verify->isOpen() &&
+                    verify->size(req.remotePath, &remoteSize).ok() &&
+                    remoteSize != localSize) {
+                    error = "size mismatch after push: remote " +
+                            std::to_string(remoteSize) + " vs local " +
+                            std::to_string(localSize);
+                    finalState = TransferState::Failed;
                 }
             }
+            break;
+        }
+        if (finalState == TransferState::Failed && attemptsMade > 1)
+            error += "（已自动重试 " + std::to_string(attemptsMade - 1) +
+                     " 次仍失败）";
+    }
+
+    if (finalState == TransferState::Failed) {
+        const std::string low = asciiLower(error);
+        if (low.find("check --sftp-cmd") == std::string::npos &&
+            (low.find("failed getting banner") != std::string::npos ||
+             low.find("ssh banner") != std::string::npos ||
+             low.find("handshake") != std::string::npos ||
+             low.find("status message") != std::string::npos)) {
+            error += "；远端 SSH 可能限制了并发连接，请把「并发数」调到 1 后重试，"
+                     "并检查 sshd MaxStartups 或 fail2ban 是否拦截了客户端";
         }
     }
 
@@ -1820,7 +2146,8 @@ bool remoteSupportsZstd(const SshEndpoint& ep,
 
 }  // namespace
 
-void TransferQueue::runDirArchiveJob(Job* job, const TransferEvent& started) {
+void TransferQueue::runDirArchiveJob(Job* job, const TransferEvent& started,
+                                     int workerIndex) {
     const TransferRequest& req = job->req;
     const HostKeyPolicy hkPolicy = req.trustedHostKeyHex.empty()
         ? HostKeyPolicy::AcceptNew : HostKeyPolicy::Strict;
@@ -1870,18 +2197,18 @@ void TransferQueue::runDirArchiveJob(Job* job, const TransferEvent& started) {
         } else {
             const std::string remoteArchive = req.remotePath + archiveExt;
             std::uint64_t moved = 0;
-            // One SftpSession spans the upload + remote extract so we can
-            // mkdir/remove via SFTP (no `mkdir -p`/`rm` shell dependence);
-            // the exec channel runs only `tar`.
-            std::unique_ptr<SftpSession> sftpSess;
+            // Reuse the worker's authenticated SFTP session for mkdir,
+            // upload and cleanup; only the remote `tar` needs a fresh exec
+            // channel, and that is paced by the global handshake lease.
+            SftpSession* sftpSess = nullptr;
             if (sftp) {
-                sftpSess = std::make_unique<SftpSession>(hkPolicy);
-                std::string accepted;
-                SftpResult r = sftpSess->open(req.ssh, req.trustedHostKeyHex,
-                                              &accepted);
+                SftpResult r = sftpSessionFor(
+                    workerIndex, req.ssh, req.trustedHostKeyHex, hkPolicy,
+                    &job->ctl, 3, {}, &sftpSess);
                 if (!r.ok()) {
                     error = "sftp open: " + r.message;
-                    finalState = TransferState::Failed;
+                    finalState = r.status == SftpStatus::Canceled
+                        ? TransferState::Canceled : TransferState::Failed;
                 }
             } else {
                 FtpSession f;
@@ -1900,6 +2227,7 @@ void TransferQueue::runDirArchiveJob(Job* job, const TransferEvent& started) {
             }
 
             if (sftp && finalState == TransferState::Done) {
+                SftpProgressScope progressScope{sftpSess};
                 // Make the target directory (and its parents) via SFTP, then
                 // stream the archive up and unpack it on the remote. Plain
                 // `tar -xf` is used when the host has no zstd executable.
@@ -1910,12 +2238,16 @@ void TransferQueue::runDirArchiveJob(Job* job, const TransferEvent& started) {
                 sftpSess->setProgressCallback([&](std::uint64_t m, std::uint64_t t) {
                     emitProgress(m, t);
                 });
-                SftpResult tr = sftpSess->upload(tmp, remoteArchive, 0, &moved, &job->ctl);
+                SftpResult tr = sftpSess->upload(tmp, remoteArchive, 0, &moved,
+                                                &job->ctl);
+                progressScope.reset();
                 if (tr.status == SftpStatus::Canceled) {
                     finalState = TransferState::Canceled;
                 } else if (!tr.ok()) {
                     error = tr.message;
                     finalState = TransferState::Failed;
+                    if (isTransientSftpError(tr))
+                        releaseSftpSession(workerIndex);
                 } else {
                     std::string cmdErr;
                     const std::string cmd = std::string(useZstd
@@ -1964,18 +2296,24 @@ void TransferQueue::runDirArchiveJob(Job* job, const TransferEvent& started) {
             } else {
                 // 2) download the archive.
                 const std::string tmp = req.localPath + ".dirarchive.tmp";
-                SftpSession s(hkPolicy);
-                std::string accepted;
-                SftpResult r = s.open(req.ssh, req.trustedHostKeyHex, &accepted);
+                SftpSession* sftpSess = nullptr;
+                SftpResult r = sftpSessionFor(
+                    workerIndex, req.ssh, req.trustedHostKeyHex, hkPolicy,
+                    &job->ctl, 3, {}, &sftpSess);
                 std::uint64_t moved = 0;
                 if (!r.ok()) {
                     error = "sftp open: " + r.message;
-                    finalState = TransferState::Failed;
+                    finalState = r.status == SftpStatus::Canceled
+                        ? TransferState::Canceled : TransferState::Failed;
                 } else {
-                    s.setProgressCallback([&](std::uint64_t m, std::uint64_t t) {
-                        emitProgress(m, t);
-                    });
-                    SftpResult tr = s.download(remoteArchive, tmp, 0, &moved, &job->ctl);
+                    SftpProgressScope progressScope{sftpSess};
+                    sftpSess->setProgressCallback(
+                        [&](std::uint64_t m, std::uint64_t t) {
+                            emitProgress(m, t);
+                        });
+                    SftpResult tr = sftpSess->download(remoteArchive, tmp, 0,
+                                                      &moved, &job->ctl);
+                    progressScope.reset();
                     if (tr.status == SftpStatus::Canceled) {
                         finalState = TransferState::Canceled;
                         std::remove(tmp.c_str());
@@ -1983,6 +2321,8 @@ void TransferQueue::runDirArchiveJob(Job* job, const TransferEvent& started) {
                         error = tr.message;
                         finalState = TransferState::Failed;
                         std::remove(tmp.c_str());
+                        if (isTransientSftpError(tr))
+                            releaseSftpSession(workerIndex);
                     } else {
                         // 3) extract locally. Guard before creating the
                         //    destination: if a same-named FILE is already
@@ -2011,7 +2351,7 @@ void TransferQueue::runDirArchiveJob(Job* job, const TransferEvent& started) {
                             } else {
                                 // Remove the remote archive now that we have
                                 // it unpacked locally.
-                                SftpResult rr = s.removeFile(remoteArchive);
+                                SftpResult rr = sftpSess->removeFile(remoteArchive);
                                 (void)rr;
                             }
                         }

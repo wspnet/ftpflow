@@ -42,6 +42,12 @@ class TransferJournal;   // defined in transfer_journal.hpp (includes us)
 // implemented in transfer_queue.cpp.
 bool isTransientFtpError(const FtpResult& r);
 
+// Same policy for SFTP and raw SSH exec results. "Failed getting banner",
+// socket drops and status-message timeouts are transient; auth/host-key/
+// local-IO/cancel errors must fail immediately. Exposed for unit testing.
+bool isTransientSftpError(const SftpResult& r);
+bool isTransientSshError(const SshResult& r);
+
 // A "Compress" upload runs a remote decompressor over a raw SSH exec
 // channel (default: `zstd -d -c - -o {file}`). A host without the zstd
 // binary can never finish that pipeline -- the shell exits 127 after the
@@ -344,7 +350,8 @@ private:
     // Directory-archive pipeline: pack a folder into one zstd tar, transfer
     // it, and extract on the far side (see TransferRequest::dirArchive).
     // Emits the Started/Progress/Finished events itself.
-    void runDirArchiveJob(Job* job, const TransferEvent& started);
+    void runDirArchiveJob(Job* job, const TransferEvent& started,
+                          int workerIndex);
     void emitEvent(const TransferEvent& ev);
     std::shared_ptr<Job> popJob(int workerIndex);
     bool allIdleLocked() const { return queue_.empty() && running_ == 0; }
@@ -369,6 +376,30 @@ private:
                             FtpSession** out);
     void releaseFtpSession(int workerIndex);
     void clearRemoteDirCache();
+
+    // ---- SFTP session reuse ----------------------------------------------
+    // One authenticated SftpSession per worker. Without this, every file in
+    // a recursive transfer performed a fresh TCP + SSH banner + auth + SFTP
+    // subsystem handshake. On hosts with a low sshd MaxStartups that shows
+    // up as "sftp open: handshake: Failed getting banner", and the GUI's
+    // own listing/reconnect connection then times out too.
+    struct SftpSlot {
+        std::unique_ptr<SftpSession> session;
+        SshEndpoint endpoint;
+        std::vector<std::string> trustedHostKeyHex;
+        HostKeyPolicy policy = HostKeyPolicy::Strict;
+    };
+    std::vector<SftpSlot> sftpSlots_;   // fixed size, indexed by workerIndex
+    // `maxOpenAttempts` is 1 when the caller owns the retry loop, 3 for
+    // one-shot helpers (FTZ/archive/stat). `onRetry` emits UI feedback.
+    SftpResult sftpSessionFor(int workerIndex, const SshEndpoint& ep,
+                              const std::vector<std::string>& trusted,
+                              HostKeyPolicy policy,
+                              const TransferControl* ctl,
+                              int maxOpenAttempts,
+                              const std::function<void(int, int)>& onRetry,
+                              SftpSession** out);
+    void releaseSftpSession(int workerIndex);
 
     // Remote parent directories already created (or known to exist) in this
     // queue's lifetime. Keyed by endpoint-scope|path so a folder upload of

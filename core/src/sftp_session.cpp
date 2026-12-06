@@ -138,6 +138,7 @@ SftpResult SftpSession::open(const SshEndpoint& ep,
                              std::string* acceptedHostKeyHex) {
     if (impl_ == nullptr) impl_ = new Impl();
     close();
+    SshHandshakeLease handshakeLease;
 
     addrinfo hints{};
     hints.ai_family = AF_UNSPEC;
@@ -166,8 +167,18 @@ SftpResult SftpSession::open(const SshEndpoint& ep,
     libssh2_session_set_blocking(impl_->session, 0);
 
     int rc = 0;
+    // A throttled sshd may accept TCP and never send its SSH banner. Bound
+    // the exchange so the queue can retry on a fresh connection instead of
+    // looping on EAGAIN indefinitely.
+    const auto bannerDeadline = std::chrono::steady_clock::now() +
+                                std::chrono::seconds(20);
     while ((rc = libssh2_session_handshake(impl_->session, (int)impl_->sock))
            == LIBSSH2_ERROR_EAGAIN) {
+        if (std::chrono::steady_clock::now() >= bannerDeadline) {
+            close();
+            return {SftpStatus::HandshakeFailed,
+                    "handshake timed out waiting for SSH banner"};
+        }
         waitSocket(impl_->sock, true, 5000);
     }
     if (rc != 0) {
@@ -221,6 +232,9 @@ SftpResult SftpSession::open(const SshEndpoint& ep,
         close();
         return r;
     }
+    // Authenticated: release the global pre-auth handshake slot. The SFTP
+    // subsystem startup below may legitimately take longer on a busy host.
+    handshakeLease.release();
 
     // Start the SFTP service. By default libssh2 requests the "sftp"
     // subsystem. When the site supplies a custom startup command (e.g.
