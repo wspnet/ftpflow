@@ -196,8 +196,8 @@ class TransferQueue {
 public:
     using EventCallback = std::function<void(const TransferEvent&)>;
 
-    // `workers` transfer slots; 2 is the sweet spot for one network path.
-    explicit TransferQueue(unsigned workers = 2, int progressMinIntervalMs = 100);
+    // `workers` transfer slots; 3 is the default for one network path.
+    explicit TransferQueue(unsigned workers = 3, int progressMinIntervalMs = 100);
     ~TransferQueue();   // drains nothing; shuts down immediately (joins)
 
     // Must be set before the first enqueue (events fire on worker threads;

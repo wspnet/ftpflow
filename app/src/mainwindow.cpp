@@ -451,14 +451,25 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     if (sessionLocked_)
         QTimer::singleShot(0, this, &MainWindow::onStartupUnlock);
 
-    // Default concurrency is 2 simultaneous transfers (FileZilla-style).
-    // Shared-hosting FTP servers cap connections per IP and throttle rapid
-    // logins / concurrent PASV data connections; 5 workers used to produce
-    // bursts of "Connection timed out" (upload) and "Transferred a partial
-    // file" (download) on such hosts. The user's last choice is persisted in
+    // Default concurrency is 3 simultaneous transfers. Shared-hosting FTP
+    // servers cap connections per IP and throttle rapid logins / concurrent
+    // PASV data connections; 5 workers used to produce bursts of
+    // "Connection timed out" (upload) and "Transferred a partial file"
+    // (download) on such hosts. The user's last choice is persisted in
     // QSettings; clamp out-of-range values written by older builds.
-    int workers = QSettings().value("transfer/workers", 2).toInt();
-    if (workers < 1 || workers > 64) workers = 2;
+    constexpr int kDefaultWorkers = 3;
+    QSettings st;
+    int workers = st.value("transfer/workers", kDefaultWorkers).toInt();
+    // Older builds defaulted to 2. Migrate once so an upgrade actually shows
+    // 3; a value the user explicitly set to something else is preserved.
+    if (!st.contains("transfer/workersDefaultV3")) {
+        if (workers == 2) {
+            workers = kDefaultWorkers;
+            st.setValue("transfer/workers", workers);
+        }
+        st.setValue("transfer/workersDefaultV3", 1);
+    }
+    if (workers < 1 || workers > 64) workers = kDefaultWorkers;
     queue_ = std::make_unique<TransferQueue>(
         static_cast<unsigned>(workers), 100);
     if (workersSpin_) {
@@ -913,11 +924,11 @@ void MainWindow::buildUi() {
     dockBarLay->addWidget(new QLabel("并发:", dockBar));
     workersSpin_ = new QSpinBox(dockBar);
     workersSpin_->setRange(1, 64);
-    workersSpin_->setValue(2);   // default; ctor applies the persisted value
+    workersSpin_->setValue(3);   // default; ctor applies the persisted value
     workersSpin_->setToolTip(
-        "同时传输的 worker 数（1-64）。共享主机 / 虚拟主机 FTP 建议保持 2；"
-        "并发过高会被服务器限流，导致连接超时或「传输了部分文件」失败。"
-        "调小会让多余 worker 跑完当前文件后退出。");
+        "同时传输的 worker 数（1-64），默认 3。共享主机 / 虚拟主机 FTP "
+        "若被限流，可调到 2 或 1；并发过高会导致连接超时或"
+        "「传输了部分文件」失败。调小会让多余 worker 跑完当前文件后退出。");
     dockBarLay->addWidget(workersSpin_);
     // Same-name destination policy. Applied to newly enqueued transfers.
     dockBarLay->addWidget(new QLabel("同名文件:", dockBar));

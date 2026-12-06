@@ -1747,7 +1747,7 @@ void TransferQueue::runJob(Job* job, int workerIndex) {
             for (char& c : low)
                 if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
             if (low.find("partial file") != std::string::npos)
-                error += "；服务器可能限制了并发连接数，请把「并发数」调到 2 后重试";
+                error += "；服务器可能限制了并发连接数，请调小「并发数」（例如 2 或 1）后重试";
         }
     } else if (mode == TransferMode::Store) {
         // One authenticated SFTP session per worker, reused across files.

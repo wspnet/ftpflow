@@ -789,7 +789,7 @@ int cmdQueue(const std::vector<std::string>& a) {
             std::atoi(ep.host.c_str() + colon + 1));
         ep.host = fopt.host = ep.host.substr(0, colon);
     }
-    unsigned workers = 2;
+    unsigned workers = 3;
     int level = 3;
     std::string cmdTemplate;
     bool store = false;

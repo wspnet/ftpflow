@@ -50,7 +50,7 @@ enum class HostKeyPolicy : std::uint8_t {
 // A process-wide lease for the connect -> SSH banner -> auth phase. Servers
 // with a low sshd MaxStartups (or fail2ban/login throttling) answer a burst
 // of new connections with a TCP accept followed by no SSH banner; libssh2
-// then reports "Failed getting banner". Two batch workers plus the file
+// then reports "Failed getting banner". Several batch workers plus the file
 // browser's reconnect can otherwise keep the server in that state forever.
 //
 // The lease is released as soon as authentication succeeds, so established
