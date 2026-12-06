@@ -129,8 +129,9 @@ struct ListingPage {
 };
 
 // Result of stat-ing a single remote file: size plus last-modified time.
-// Used for same-name conflict detection (Smart policy compares both). A
-// backend that cannot report mtime leaves mtimeUnix == 0 ("unknown").
+// Used for same-name conflict detection (Smart policy uses size only, then
+// compares actual bytes; mtime is informational and deliberately ignored).
+// A backend that cannot report mtime leaves mtimeUnix == 0 ("unknown").
 struct RemoteStat {
     bool exists = false;
     bool isDir = false;

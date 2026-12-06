@@ -5,8 +5,9 @@
 // Verifies:
 //   1. SftpSession::stat() reports size + mtime.
 //   2. Upload then Skip re-upload -> job is Skipped (destination untouched).
-//   3. Upload then Smart re-upload of an identical file -> Skipped.
-//   4. Modify the source (size/mtime change) then Smart re-upload -> overwrites.
+//   3. Upload then Smart re-upload of an identical file -> Skipped, even
+//      though the remote mtime now differs (Smart compares bytes, not time).
+//   4. Change the source bytes then Smart re-upload -> overwrites.
 #include "ftpflow/transfer_queue.hpp"
 #include "ftpflow/text_codec.hpp"
 
@@ -153,12 +154,14 @@ int main() {
     ftpflow::TransferState skip = runUpload(ftpflow::ConflictPolicy::Skip);
     CHECK(skip == ftpflow::TransferState::Skipped);
 
-    // Re-upload the SAME bytes with Smart -> Skipped (identical).
+    // Re-upload the SAME bytes with Smart -> Skipped. The remote mtime is
+    // now the previous upload time, so this also pins "different timestamp
+    // but identical content must still be skipped".
     ftpflow::TransferState smartSame = runUpload(ftpflow::ConflictPolicy::Smart);
     CHECK(smartSame == ftpflow::TransferState::Skipped);
 
-    // Modify the source (different size + mtime) then Smart -> overwrite.
-    // Give the mtime a chance to advance so the comparison is meaningful.
+    // Change the source bytes then Smart -> overwrite. Keeping the size
+    // identical would be an even stronger case, but any real change works.
     std::this_thread::sleep_for(std::chrono::seconds(2));
     writeFile(localFile, "hello conflict v2 with more bytes!\n");
     ftpflow::TransferState smartDiff = runUpload(ftpflow::ConflictPolicy::Smart);

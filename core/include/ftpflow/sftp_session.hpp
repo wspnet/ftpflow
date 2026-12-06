@@ -99,6 +99,13 @@ public:
     // usual. mtimeUnix is 0 when the server does not report it.
     SftpResult stat(const std::string& remotePath, RemoteStat* out);
 
+    // Byte-for-byte compare of a remote file against a local file without
+    // writing anything. Stops at the first difference. `*out` is false on
+    // any I/O failure, which callers treat as "not proven identical".
+    SftpResult contentEquals(const std::string& remotePath,
+                             const std::string& localPath, bool* out,
+                             const TransferControl* ctl = nullptr);
+
     // Downloads remote -> local in 64 KiB chunks. `resumeBytes` seeks the
     // remote handle and appends to the local file. `ctl` is polled between
     // chunks (pause parks, cancel aborts -> SftpStatus::Canceled). `moved`

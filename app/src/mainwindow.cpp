@@ -939,7 +939,10 @@ void MainWindow::buildUi() {
     conflictCombo_->setCurrentIndex(0);   // Smart by default
     conflictCombo_->setToolTip(
         "遇到同名文件时如何处理：\n"
-        "· 智能：大小或修改时间不同才覆盖，完全相同则跳过\n"
+        "· 智能：逐个比较文件的实际内容，字节完全相同才跳过；\n"
+        "  修改时间不再参与判断（上传后远端时间必然与本地不同）。\n"
+        "  内容有改动就会覆盖，即使大小、时间看起来一样；\n"
+        "  需读取远端文件核对，大批量时比「覆盖」慢。\n"
         "· 覆盖：始终覆盖同名文件\n"
         "· 跳过：始终跳过已存在的同名文件");
     dockBarLay->addWidget(conflictCombo_);

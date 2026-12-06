@@ -465,6 +465,84 @@ SftpResult SftpSession::stat(const std::string& remotePath, RemoteStat* out) {
     return {};
 }
 
+SftpResult SftpSession::contentEquals(const std::string& remotePath,
+                                      const std::string& localPath, bool* out,
+                                      const TransferControl* ctl) {
+    if (out) *out = false;
+    if (state_ != State::Open || !impl_->sftp)
+        return {SftpStatus::IoError, "session not open"};
+
+    LIBSSH2_SFTP_HANDLE* h = nullptr;
+    while ((h = libssh2_sftp_open(impl_->sftp, remotePath.c_str(),
+                                  LIBSSH2_FXF_READ, 0)) == nullptr &&
+           libssh2_session_last_errno(impl_->session) == LIBSSH2_ERROR_EAGAIN) {
+        waitSocket(impl_->sock, false, 5000);
+    }
+    if (!h)
+        return mapSshErr(classifySftpErr(impl_->sftp),
+                         ("open " + remotePath + " for read").c_str(),
+                         impl_->session);
+
+    std::FILE* f = openLocalFile(localPath, "rb");
+    if (!f) {
+        libssh2_sftp_close(h);
+        return {SftpStatus::IoError, "cannot open local " + localPath};
+    }
+
+    std::vector<char> rbuf(64 * 1024), lbuf(64 * 1024);
+    SftpResult result;
+    bool equal = true;
+    for (;;) {
+        if (ctlParkOrAbort(ctl)) {
+            result = {SftpStatus::Canceled, "canceled by caller"};
+            break;
+        }
+        ssize_t n = 0;
+        while ((n = libssh2_sftp_read(h, rbuf.data(),
+                                      (unsigned int)rbuf.size()))
+               == LIBSSH2_ERROR_EAGAIN) {
+            if (!waitSocket(impl_->sock, false, 10000)) {
+                result = {SftpStatus::IoError, "read timeout"};
+                break;
+            }
+        }
+        if (n == 0) break;                       // EOF
+        if (n < 0 || !result.ok()) {
+            if (result.ok())
+                result = mapSshErr(classifySftpErr(impl_->sftp),
+                                   ("read " + remotePath).c_str(),
+                                   impl_->session);
+            break;
+        }
+        const std::size_t got =
+            std::fread(lbuf.data(), 1, (std::size_t)n, f);
+        if (got != (std::size_t)n) {
+            if (std::ferror(f))
+                result = {SftpStatus::IoError,
+                          "local read failed: " + localPath};
+            equal = false;                       // length differs
+            break;
+        }
+        if (std::memcmp(lbuf.data(), rbuf.data(), (std::size_t)n) != 0) {
+            equal = false;                       // first differing chunk
+            break;
+        }
+        throttle(ctl, (std::uint64_t)n);         // count as transferred bytes
+    }
+
+    if (result.ok() && equal) {
+        const int ch = std::fgetc(f);
+        if (ch != EOF) equal = false;            // local file is longer
+        else if (std::ferror(f))
+            result = {SftpStatus::IoError, "local read failed: " + localPath};
+    }
+    if (std::fclose(f) != 0 && result.ok())
+        result = {SftpStatus::IoError, "local close failed: " + localPath};
+    libssh2_sftp_close(h);
+    if (result.ok() && out) *out = equal;
+    return result;
+}
+
 SftpResult SftpSession::download(const std::string& remotePath,
                                  const std::string& localPath,
                                  std::uint64_t resumeBytes,
@@ -810,6 +888,10 @@ SftpResult SftpSession::size(const std::string&, std::uint64_t*) {
     return {SftpStatus::EngineUnavailable, "built without libssh2"};
 }
 SftpResult SftpSession::stat(const std::string&, RemoteStat*) {
+    return {SftpStatus::EngineUnavailable, "built without libssh2"};
+}
+SftpResult SftpSession::contentEquals(const std::string&, const std::string&,
+                                      bool*, const TransferControl*) {
     return {SftpStatus::EngineUnavailable, "built without libssh2"};
 }
 SftpResult SftpSession::download(const std::string&, const std::string&,

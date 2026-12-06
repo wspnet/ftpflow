@@ -328,21 +328,21 @@ RemoteStat localStat(const std::string& path) {
     return s;
 }
 
-// Stat the request's remote path, opening a short-lived session. Best effort:
-// on any failure `out` keeps exists == false (treated as "no conflict").
-RemoteStat remoteStatFor(const TransferRequest& req, HostKeyPolicy hkPolicy) {
+// Stat the request's remote path using the worker's already-authenticated
+// session. Opening a fresh connection per file just to stat the target was a
+// major source of SSH handshake storms on throttled servers. Best effort: on
+// any failure `out` keeps exists == false (treated as "no conflict").
+RemoteStat remoteStatFor(const TransferRequest& req,
+                         FtpSession* ftp, SftpSession* sftp) {
     RemoteStat s;
     if (req.protocol == BackendKind::Ftp) {
-        FtpSession f;
-        if (f.open(req.ftp).ok()) {
-            FtpResult r = f.stat(req.remotePath, &s);
+        if (ftp) {
+            FtpResult r = ftp->stat(req.remotePath, &s);
             (void)r;
         }
     } else {
-        SftpSession sftp(hkPolicy);
-        std::string k;
-        if (sftp.open(req.ssh, req.trustedHostKeyHex, &k).ok()) {
-            SftpResult r = sftp.stat(req.remotePath, &s);
+        if (sftp) {
+            SftpResult r = sftp->stat(req.remotePath, &s);
             (void)r;
         }
     }
@@ -535,7 +535,9 @@ FtpResult TransferQueue::ftpSessionFor(int workerIndex,
     const std::string key = ftpEndpointKey(opt);
     if (slot.session && slot.endpointKey == key) {
         // Reuse the live control connection: no new TCP handshake, no
-        // USER/PASS, no PWD probe for this file.
+        // USER/PASS, no PWD probe for this file. Never carry a callback
+        // from the previous job -- it captures stack objects that are gone.
+        slot.session->setProgressCallback(nullptr);
         if (out) *out = slot.session.get();
         return {};
     }
@@ -1380,22 +1382,60 @@ void TransferQueue::runJob(Job* job, int workerIndex) {
 
     // ---- same-name conflict detection (plain files only) ------------------
     // Overwrite (default) and Ftz1 containers skip this entirely (zero cost).
-    // Skip/Smart stat the destination once and decide before transferring.
+    // Skip/Smart use the worker's CACHED session. Opening a short-lived
+    // connection per file only to stat the target doubled the handshake
+    // count on every batch and triggered sshd MaxStartups throttling.
     if (req.conflict != ConflictPolicy::Overwrite &&
         mode != TransferMode::Ftz1) {
+        FtpSession* conflictFtp = nullptr;
+        SftpSession* conflictSftp = nullptr;
+        if (req.protocol == BackendKind::Ftp) {
+            const FtpResult cr =
+                ftpSessionFor(workerIndex, req.ftp, &conflictFtp);
+            if (!cr.ok()) conflictFtp = nullptr;   // proceed conservatively
+        } else {
+            // No retry here: the transfer stage below opens with its full
+            // backoff + UI "retrying" note. A single attempt is enough to
+            // decide whether a cached session is available for the check.
+            const SftpResult cr = sftpSessionFor(
+                workerIndex, req.ssh, req.trustedHostKeyHex, hkPolicy,
+                &job->ctl, 1, nullptr, &conflictSftp);
+            if (!cr.ok()) conflictSftp = nullptr;
+        }
+
         RemoteStat src, dst;
         if (req.direction == TransferDirection::Upload) {
             src = localStat(req.localPath);
-            dst = remoteStatFor(req, hkPolicy);
+            dst = remoteStatFor(req, conflictFtp, conflictSftp);
         } else {
-            src = remoteStatFor(req, hkPolicy);
+            src = remoteStatFor(req, conflictFtp, conflictSftp);
             dst = localStat(req.localPath);
         }
         bool skip = false;
         if (req.conflict == ConflictPolicy::Skip) {
             skip = dst.exists;
-        } else {   // Smart
-            skip = smartShouldSkip(src, dst);
+        } else {   // Smart: prove the bytes are identical, ignore timestamps
+            bool contentMatches = false;
+            if (dst.exists && !dst.isDir && src.size == dst.size) {
+                if (src.size == 0) {
+                    // Two empty files are byte-identical by definition; do
+                    // not burn a RETR/sftp_open on every .gitkeep placeholder.
+                    contentMatches = true;
+                } else if (conflictFtp) {
+                    FtpResult cr = conflictFtp->contentEquals(
+                        req.remotePath, req.localPath, &contentMatches,
+                        &job->ctl);
+                    if (!cr.ok()) contentMatches = false;
+                } else if (conflictSftp) {
+                    SftpResult cr = conflictSftp->contentEquals(
+                        req.remotePath, req.localPath, &contentMatches,
+                        &job->ctl);
+                    if (!cr.ok()) contentMatches = false;
+                }
+            }
+            // A comparison that could not be performed never proves equality,
+            // so the file is overwritten rather than silently skipped.
+            skip = smartShouldSkip(src, dst, contentMatches);
         }
         if (skip) {
             TransferEvent se;
@@ -1406,7 +1446,9 @@ void TransferQueue::runJob(Job* job, int workerIndex) {
             se.localPath = req.localPath;
             se.remotePath = req.remotePath;
             se.direction = req.direction;
-            se.error = "目标已存在，已跳过";
+            se.error = req.conflict == ConflictPolicy::Smart
+                ? "目标文件内容完全相同，已跳过（智能）"
+                : "目标已存在，已跳过";
             job->state = TransferState::Skipped;
             emitEvent(se);
             if (journal_ && journal_->enabled()) {

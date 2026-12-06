@@ -135,30 +135,39 @@ int main() {
 
         RemoteStat src; src.exists = true; src.size = 100; src.mtimeUnix = 5;
 
-        // Destination missing -> never skip (overwrite).
+        // Destination missing -> never skip (overwrite), even if a broken
+        // caller claims the contents match.
         RemoteStat absent;
-        CHECK(!smartShouldSkip(src, absent));
+        CHECK(!smartShouldSkip(src, absent, true));
 
-        // Same size + same mtime -> skip.
+        // Same size + PROVEN identical bytes -> skip, regardless of mtime.
+        // After an upload the remote mtime is "now" while the local file
+        // keeps its edit time, so this used to overwrite unchanged files.
+        RemoteStat diffTime; diffTime.exists = true; diffTime.size = 100;
+        diffTime.mtimeUnix = 9;
+        CHECK(smartShouldSkip(src, diffTime, true));
+        CHECK(!smartShouldSkip(src, diffTime, false));
+
+        // Same mtime but different bytes -> MUST overwrite. Old size+mtime
+        // logic silently skipped this (FTP always reports mtime == 0).
         RemoteStat same; same.exists = true; same.size = 100; same.mtimeUnix = 5;
-        CHECK(smartShouldSkip(src, same));
+        CHECK(!smartShouldSkip(src, same, false));
 
-        // Different size -> overwrite.
-        RemoteStat diffSize; diffSize.exists = true; diffSize.size = 200; diffSize.mtimeUnix = 5;
-        CHECK(!smartShouldSkip(src, diffSize));
+        // Unknown mtime is no longer a shortcut: content must be proven.
+        RemoteStat unknownTime; unknownTime.exists = true;
+        unknownTime.size = 100; unknownTime.mtimeUnix = 0;
+        CHECK(smartShouldSkip(src, unknownTime, true));
+        CHECK(!smartShouldSkip(src, unknownTime, false));
 
-        // Different mtime (same size) -> overwrite.
-        RemoteStat diffTime; diffTime.exists = true; diffTime.size = 100; diffTime.mtimeUnix = 9;
-        CHECK(!smartShouldSkip(src, diffTime));
+        // Different size -> overwrite without reading any content.
+        RemoteStat diffSize; diffSize.exists = true; diffSize.size = 200;
+        diffSize.mtimeUnix = 5;
+        CHECK(!smartShouldSkip(src, diffSize, true));
 
-        // Unknown mtime on either side (0) -> falls back to size-only:
-        // same size + unknown time -> skip (cannot prove it differs).
-        RemoteStat unknownTime; unknownTime.exists = true; unknownTime.size = 100; unknownTime.mtimeUnix = 0;
-        CHECK(smartShouldSkip(src, unknownTime));
-
-        // Directory destination is never "the same file" -> not skipped.
-        RemoteStat dir; dir.exists = true; dir.isDir = true; dir.size = 100; dir.mtimeUnix = 5;
-        CHECK(!smartShouldSkip(src, dir));
+        // Directory destination is never "the same file".
+        RemoteStat dir; dir.exists = true; dir.isDir = true; dir.size = 100;
+        dir.mtimeUnix = 5;
+        CHECK(!smartShouldSkip(src, dir, true));
     }
 
     // ---- Part A0b: custom SFTP startup command forces the Store pipeline -

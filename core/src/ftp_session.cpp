@@ -234,6 +234,37 @@ std::size_t writeToFile(char* ptr, std::size_t sz, std::size_t nm,
     return std::fwrite(ptr, 1, sz * nm, f);
 }
 
+// ---- byte-for-byte conflict check -----------------------------------------
+struct ContentCompareCtx {
+    std::FILE* local = nullptr;
+    bool mismatch = false;     // first differing byte (or length) found
+    bool localError = false;
+    std::vector<char> buf;
+};
+
+// Returning 0 aborts the RETR as soon as a difference is known. libcurl then
+// reports CURLE_WRITE_ERROR, which contentEquals() translates into a plain
+// "not equal" answer instead of a failed operation.
+std::size_t writeCompare(char* ptr, std::size_t sz, std::size_t nm,
+                         void* userdata) {
+    auto* c = static_cast<ContentCompareCtx*>(userdata);
+    const std::size_t n = sz * nm;
+    if (c->mismatch) return 0;
+    if (n == 0) return 0;
+    c->buf.resize(n);
+    const std::size_t got = std::fread(c->buf.data(), 1, n, c->local);
+    if (got != n) {
+        c->localError = std::ferror(c->local) != 0;
+        c->mismatch = true;
+        return 0;
+    }
+    if (std::memcmp(c->buf.data(), ptr, n) != 0) {
+        c->mismatch = true;
+        return 0;
+    }
+    return n;
+}
+
 std::size_t readFromFile(char* ptr, std::size_t sz, std::size_t nm,
                          void* userdata) {
     std::FILE* f = static_cast<std::FILE*>(userdata);
@@ -904,6 +935,61 @@ FtpResult FtpSession::stat(const std::string& remotePath, RemoteStat* out) {
     return {};
 }
 
+FtpResult FtpSession::contentEquals(const std::string& remotePath,
+                                    const std::string& localPath, bool* out,
+                                    const TransferControl* ctl) {
+    if (out) *out = false;
+    if (!opened_ || !impl_ || !impl_->easy)
+        return {FtpStatus::IoError, "session not open"};
+
+    // This easy handle is shared by many files: never inherit REST, QUOTE,
+    // NOBODY or a stale WRITEDATA from the previous request.
+    resetPerTransferOptions(impl_->easy);
+    impl_->xfer.lastBytes = 0;
+
+    std::FILE* f = openLocalFile(localPath, "rb");
+    if (!f) return {FtpStatus::IoError, "cannot open local " + localPath};
+
+    ContentCompareCtx ctx;
+    ctx.local = f;
+    impl_->xfer.ctl = ctl;
+    impl_->xfer.isUpload = false;
+    ::curl_easy_setopt(impl_->easy, CURLOPT_URL,
+                       makeUrl(opt_, remotePath, false).c_str());
+    ::curl_easy_setopt(impl_->easy, CURLOPT_WRITEFUNCTION, writeCompare);
+    ::curl_easy_setopt(impl_->easy, CURLOPT_WRITEDATA, &ctx);
+    const CURLcode rc = ::curl_easy_perform(impl_->easy);
+
+    // A stale SIZE can make the remote stream shorter than the local file.
+    // One extra byte check prevents that from looking "identical".
+    bool trailing = false;
+    if (!ctx.mismatch && rc == CURLE_OK) {
+        const int ch = std::fgetc(f);
+        if (ch != EOF) trailing = true;
+        else if (std::ferror(f)) ctx.localError = true;
+    }
+    std::fclose(f);
+    detachCurlIo(impl_->easy);   // ctx is a stack object -- never reuse it
+    impl_->xfer.ctl = nullptr;
+    ::curl_easy_setopt(impl_->easy, CURLOPT_RESUME_FROM_LARGE, (curl_off_t)0);
+
+    if (rc == CURLE_ABORTED_BY_CALLBACK)
+        return {FtpStatus::Canceled, "canceled by caller", rc};
+    if (ctx.localError)
+        return {FtpStatus::DownloadFailed,
+                "local read failed: " + localPath, rc};
+    // A deliberate early stop is a normal "different" answer, not an error.
+    if (ctx.mismatch && (rc == CURLE_WRITE_ERROR || rc == CURLE_OK)) {
+        if (out) *out = false;
+        return {};
+    }
+    if (rc != CURLE_OK)
+        return {FtpStatus::DownloadFailed,
+                std::string("compare: ") + ::curl_easy_strerror(rc), rc};
+    if (out) *out = !trailing;
+    return {};
+}
+
 FtpResult FtpSession::download(const std::string& remotePath,
                                const std::string& localPath,
                                std::uint64_t resumeBytes,
@@ -1328,6 +1414,10 @@ FtpResult FtpSession::size(const std::string&, std::uint64_t*) {
     return {FtpStatus::EngineUnavailable, "built without libcurl"};
 }
 FtpResult FtpSession::stat(const std::string&, RemoteStat*) {
+    return {FtpStatus::EngineUnavailable, "built without libcurl"};
+}
+FtpResult FtpSession::contentEquals(const std::string&, const std::string&,
+                                    bool*, const TransferControl*) {
     return {FtpStatus::EngineUnavailable, "built without libcurl"};
 }
 

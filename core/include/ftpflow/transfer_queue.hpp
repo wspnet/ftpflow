@@ -79,19 +79,20 @@ int transferPriorityRank(TransferPriority priority);
 enum class ConflictPolicy : std::uint8_t {
     Overwrite,   // always replace the existing file
     Skip,        // never touch it; mark the job Skipped
-    Smart,       // compare size + mtime: identical -> skip, else overwrite
+    Smart,       // compare actual bytes: identical -> skip, else overwrite
 };
 
-// Smart-policy decision: keep the existing destination (skip) vs overwrite.
-// Returns true when the destination should be kept. Sizes differ -> overwrite;
-// mtimes differ (when both are known) -> overwrite; otherwise keep. A
-// directory destination is never "the same file", so it is never skipped.
-inline bool smartShouldSkip(const RemoteStat& src, const RemoteStat& dst) {
+// Smart-policy decision: keep the destination only when the bytes are
+// PROVEN identical. Timestamps are deliberately ignored: after an upload the
+// remote mtime is "now" while the local one is the edit time, and FTP often
+// cannot report mtime at all, so size+mtime used to either overwrite unchanged
+// files or skip changed ones. `contentMatches` must be the result of a real
+// byte comparison; false (including "could not compare") means overwrite.
+inline bool smartShouldSkip(const RemoteStat& src, const RemoteStat& dst,
+                            bool contentMatches) {
     if (!dst.exists || dst.isDir) return false;
-    if (src.size != dst.size) return false;              // different size
-    if (src.mtimeUnix != 0 && dst.mtimeUnix != 0 &&
-        src.mtimeUnix != dst.mtimeUnix) return false;     // different time
-    return true;   // same size (+ same/unknown time) -> keep existing
+    if (src.size != dst.size) return false;   // different size: no need to read
+    return contentMatches;
 }
 
 struct TransferRequest {
@@ -124,10 +125,10 @@ struct TransferRequest {
     bool resume = false;
 
     // Same-name destination handling. Overwrite (default) always replaces;
-    // Skip never touches an existing destination; Smart compares size and
-    // mtime and only overwrites when they differ (identical -> skip).
-    // Applies to plain file transfers (Store / Compress / Ftz1), not to
-    // directory-archive jobs.
+    // Skip never touches an existing destination; Smart compares the actual
+    // bytes and only overwrites when they differ (identical -> skip).
+    // Applies to plain file transfers (Store / Compress), not to FTZ1
+    // containers or directory-archive jobs.
     ConflictPolicy conflict = ConflictPolicy::Overwrite;
 
     // Ship as an FTZ1 container (SFTP endpoints only, both directions).

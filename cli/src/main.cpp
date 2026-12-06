@@ -750,6 +750,7 @@ int cmdSftp(const std::vector<std::string>& a) {
 
 // queue <ftp|sftp|ssh> <host[:port]> <user> <pw|-> [--key K] [--workers N]
 //       [--level N] [--cmd T] [--store] [--resume] [--ftz] [--down] [-r]
+//       [--conflict smart|overwrite|skip]
 //       <local> <remote> [<local> <remote>...]
 //   Enqueues transfers through the concurrent TransferQueue and prints the
 //   event stream. 'ssh' uploads auto-decide Compress vs Store through the
@@ -765,7 +766,9 @@ int cmdQueue(const std::vector<std::string>& a) {
             "                     [--workers N] [--level N] [--cmd T] [--store]\n"
             "                     [--resume] [--ftz] [--down] [-r]\n"
             "                     [--sftp-cmd CMD] [--journal PATH] [--restore]\n"
+            "                     [--conflict smart|overwrite|skip]\n"
             "                     <local> <remote> [...]\n"
+            "  --conflict: smart compares file bytes (default: overwrite).\n"
             "  --resume:  continue from the already-transferred prefix.\n"
             "  --ftz:     FTZ1 container mode (ssh/sftp endpoints only).\n"
             "  --down:    download direction. -r: recursive (dir roots).\n"
@@ -799,6 +802,7 @@ int cmdQueue(const std::vector<std::string>& a) {
     bool recursive = false;
     std::string journalPath;
     bool restore = false;
+    ftpflow::ConflictPolicy conflict = ftpflow::ConflictPolicy::Overwrite;
     std::vector<std::string> pos;
     for (std::size_t i = 4; i < a.size(); ++i) {
         if (a[i] == "--key" && i + 1 < a.size()) {
@@ -829,6 +833,16 @@ int cmdQueue(const std::vector<std::string>& a) {
             journalPath = a[++i];
         } else if (a[i] == "--restore") {
             restore = true;
+        } else if (a[i] == "--conflict" && i + 1 < a.size()) {
+            const std::string v = a[++i];
+            if (v == "smart") conflict = ftpflow::ConflictPolicy::Smart;
+            else if (v == "skip") conflict = ftpflow::ConflictPolicy::Skip;
+            else if (v == "overwrite") conflict = ftpflow::ConflictPolicy::Overwrite;
+            else {
+                std::fprintf(stderr, "queue: unknown conflict policy %s\n",
+                             v.c_str());
+                return 2;
+            }
         } else {
             pos.push_back(a[i]);
         }
@@ -911,6 +925,7 @@ int cmdQueue(const std::vector<std::string>& a) {
         req.pushCommandTemplate = cmdTemplate;
         req.resume = doResume;
         req.ftzArchive = ftz;
+        req.conflict = conflict;
         if (store) {
             req.autoDecide = false;
             req.mode = ftpflow::TransferMode::Store;

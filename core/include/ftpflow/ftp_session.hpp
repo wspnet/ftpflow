@@ -109,9 +109,18 @@ public:
 
     // Stat a remote file: fills `out` (exists + size). FTP cannot cheaply
     // report mtime through libcurl (MDTM needs control-response parsing), so
-    // mtimeUnix stays 0 ("unknown"); Smart conflict detection falls back to
-    // size-only comparison on FTP.
+    // mtimeUnix stays 0 ("unknown"). Smart conflict detection never relies
+    // on it -- it compares actual bytes with contentEquals().
     FtpResult stat(const std::string& remotePath, RemoteStat* out);
+
+    // Byte-for-byte compare of a remote file against a local file without
+    // writing anything. Streams both sides in chunks and stops at the first
+    // difference, so a changed file costs only a few KiB while an identical
+    // one is fully confirmed. `*out` is false on any I/O failure, which
+    // callers treat as "not proven identical" (i.e. overwrite).
+    FtpResult contentEquals(const std::string& remotePath,
+                            const std::string& localPath, bool* out,
+                            const TransferControl* ctl = nullptr);
 
     // Downloads remote -> local. `resumeBytes` continues an interrupted
     // transfer (FTP REST) by appending to the local file from that offset.
