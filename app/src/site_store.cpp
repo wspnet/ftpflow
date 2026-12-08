@@ -24,6 +24,9 @@ namespace ftpflow {
 namespace {
 
 constexpr const char* kGuestCredPrefix = "ftpflow/site/";
+// Private-key passphrases live in a sibling namespace so they never collide
+// with login passwords and can be enumerated/erased independently.
+constexpr const char* kGuestKeyCredPrefix = "ftpflow/key/";
 
 // A member scope is stored as a separate file suffix and a separate
 // credential namespace. "@" is deliberately used so a guest enumeration
@@ -349,18 +352,36 @@ QString SiteStore::credTarget(const QString& siteName) const {
     return credPrefix() + siteName;
 }
 
+QString SiteStore::credKeyTarget(const QString& siteName) const {
+    if (scope_.isEmpty())
+        return QString::fromLatin1(kGuestKeyCredPrefix) + siteName;
+    return QString::fromLatin1(kGuestKeyCredPrefix) + "@" + scope_ + "/" +
+           siteName;
+}
+
 bool SiteStore::targetInScope(const QString& target) const {
+    // A target belongs to this scope if it is a login-password credential
+    // under ftpflow/site/... OR a key-passphrase credential under
+    // ftpflow/key/... for this scope.
+    const auto siteOk = [&]() -> bool {
+        if (scope_.isEmpty()) {
+            if (!target.startsWith(QString::fromLatin1(kGuestCredPrefix)))
+                return false;
+            const QString rest = target.mid(
+                QString::fromLatin1(kGuestCredPrefix).size());
+            return !rest.isEmpty() && !rest.contains('/');
+        }
+        return target.startsWith(credPrefix());
+    };
+    if (siteOk()) return true;
     if (scope_.isEmpty()) {
-        // Guest credentials are exactly "ftpflow/site/<name>" with no
-        // further slash. Member targets ("ftpflow/site/@m_.../<name>")
-        // must NOT be touched by a guest clearAll().
-        if (!target.startsWith(QString::fromLatin1(kGuestCredPrefix)))
+        if (!target.startsWith(QString::fromLatin1(kGuestKeyCredPrefix)))
             return false;
         const QString rest = target.mid(
-            QString::fromLatin1(kGuestCredPrefix).size());
+            QString::fromLatin1(kGuestKeyCredPrefix).size());
         return !rest.isEmpty() && !rest.contains('/');
     }
-    return target.startsWith(credPrefix());
+    return target.startsWith(credKeyTarget(QString()));
 }
 
 QString SiteStore::readPassword(const QString& siteName) const {
@@ -406,32 +427,81 @@ void SiteStore::erasePassword(const QString& siteName) const {
     CredDeleteW((const wchar_t*)target.utf16(), CRED_TYPE_GENERIC, 0);
 }
 
+QString SiteStore::readKeyPassphrase(const QString& siteName) const {
+    PCREDENTIALW cred = nullptr;
+    const QString target = credKeyTarget(siteName);
+    if (!CredReadW((const wchar_t*)target.utf16(), CRED_TYPE_GENERIC, 0,
+                   &cred)) {
+        return {};
+    }
+    QString out;
+    if (cred->CredentialBlob && cred->CredentialBlobSize >= sizeof(wchar_t)) {
+        const int chars = cred->CredentialBlobSize / sizeof(wchar_t);
+        out = QString::fromWCharArray(
+            (const wchar_t*)cred->CredentialBlob, chars);
+    }
+    CredFree(cred);
+    return out;
+}
+
+bool SiteStore::writeKeyPassphrase(const QString& siteName,
+                                   const QString& passphrase) const {
+    const QString target = credKeyTarget(siteName);
+    const QString comment = QStringLiteral("ftpflow site key passphrase");
+    const wchar_t* blob = (const wchar_t*)passphrase.utf16();
+    const DWORD blobBytes =
+        (DWORD)passphrase.size() * sizeof(wchar_t);
+    CREDENTIALW c{};
+    c.Flags = 0;
+    c.Type = CRED_TYPE_GENERIC;
+    c.TargetName = (wchar_t*)target.utf16();
+    c.Comment = (wchar_t*)comment.utf16();
+    c.CredentialBlob = (LPBYTE)blob;
+    c.CredentialBlobSize = blobBytes;
+    c.Persist = CRED_PERSIST_LOCAL_MACHINE;
+    return CredWriteW(&c, 0) != 0;
+}
+
+void SiteStore::eraseKeyPassphrase(const QString& siteName) const {
+    const QString target = credKeyTarget(siteName);
+    CredDeleteW((const wchar_t*)target.utf16(), CRED_TYPE_GENERIC, 0);
+}
+
 void SiteStore::eraseAllPasswords() const {
     // First pass: every site currently known in this scope.
-    for (const SiteEntry& e : sites_) erasePassword(e.name);
+    for (const SiteEntry& e : sites_) {
+        erasePassword(e.name);
+        eraseKeyPassphrase(e.name);
+    }
 
-    // Second pass: enumerate the whole "ftpflow/site/*" namespace so even
-    // orphaned credentials (site entry removed but blob left behind) are
-    // wiped. The filter is a plain prefix wildcard; targetInScope() then
-    // makes sure we only delete blobs belonging to THIS scope.
-    const QString filter =
-        QString::fromLatin1(kGuestCredPrefix) + "*";
-    DWORD count = 0;
-    PCREDENTIALW* list = nullptr;
-    if (CredEnumerateW((const wchar_t*)filter.utf16(), 0, &count, &list)) {
-        for (DWORD i = 0; i < count; ++i) {
-            if (!list[i] || !list[i]->TargetName) continue;
-            const QString t = QString::fromWCharArray(list[i]->TargetName);
-            if (targetInScope(t))
-                CredDeleteW(list[i]->TargetName, CRED_TYPE_GENERIC, 0);
+    // Second pass: enumerate both the "ftpflow/site/*" and "ftpflow/key/*"
+    // namespaces so even orphaned credentials (site entry removed but blob
+    // left behind) are wiped. The filter is a plain prefix wildcard;
+    // targetInScope() then makes sure we only delete blobs belonging to
+    // THIS scope.
+    const QString filters[2] = {
+        QString::fromLatin1(kGuestCredPrefix) + "*",
+        QString::fromLatin1(kGuestKeyCredPrefix) + "*",
+    };
+    for (const QString& filter : filters) {
+        DWORD count = 0;
+        PCREDENTIALW* list = nullptr;
+        if (CredEnumerateW((const wchar_t*)filter.utf16(), 0, &count, &list)) {
+            for (DWORD i = 0; i < count; ++i) {
+                if (!list[i] || !list[i]->TargetName) continue;
+                const QString t = QString::fromWCharArray(list[i]->TargetName);
+                if (targetInScope(t))
+                    CredDeleteW(list[i]->TargetName, CRED_TYPE_GENERIC, 0);
+            }
+            CredFree(list);
         }
-        CredFree(list);
     }
 }
 
 SiteEntry SiteStore::withPassword(const SiteEntry& e) const {
     SiteEntry out = e;
     out.password = readPassword(e.name);
+    out.keyPassphrase = readKeyPassphrase(e.name);
     return out;
 }
 

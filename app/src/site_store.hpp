@@ -39,6 +39,9 @@ struct SiteEntry {
     QString note;           // free-form multiline remark shown in the UI
     // Transient: filled from Credential Manager, never serialized.
     QString password;
+    // Transient: the private-key passphrase (for an encrypted OpenSSH/PEM
+    // key). Filled from Credential Manager, never serialized to JSON.
+    QString keyPassphrase;
 };
 
 class SiteStore : public QObject {
@@ -103,12 +106,19 @@ public:
     bool writePassword(const QString& siteName,
                        const QString& password) const;
     void erasePassword(const QString& siteName) const;
+    // Private-key passphrase, stored separately from the login password in
+    // its own credential namespace ("ftpflow/key/<name>") so the two never
+    // collide and a key passphrase can be cleared independently.
+    QString readKeyPassphrase(const QString& siteName) const;
+    bool writeKeyPassphrase(const QString& siteName,
+                            const QString& passphrase) const;
+    void eraseKeyPassphrase(const QString& siteName) const;
     // Erase every credential belonging to the current scope, including ones
     // whose site entry is no longer in memory.
     void eraseAllPasswords() const;
 
-    // Entry copy with the password filled from Credential Manager ("" when
-    // none is stored).
+    // Entry copy with the password and key passphrase filled from
+    // Credential Manager ("" when none is stored).
     SiteEntry withPassword(const SiteEntry& e) const;
 
 signals:
@@ -119,6 +129,7 @@ signals:
 private:
     QString credPrefix() const;
     QString credTarget(const QString& siteName) const;
+    QString credKeyTarget(const QString& siteName) const;
     bool targetInScope(const QString& target) const;
     void notifyChanged();
 

@@ -619,8 +619,11 @@ void MainWindow::restoreJournal() {
                 r.ssh.password = full.password.toStdString();
                 r.ssh.sftpCommand = e.isSftp ? e.sftpCmd.toStdString()
                                              : std::string();
-                if (!e.keyPath.isEmpty())
+                if (!e.keyPath.isEmpty()) {
                     r.ssh.privateKeyPem = readKeyFile(e.keyPath);
+                    r.ssh.privateKeyPassphrase =
+                        full.keyPassphrase.toStdString();
+                }
                 r.ftp.host = r.ssh.host;
                 r.ftp.port = r.ssh.port;
                 r.ftp.user = r.ssh.user;
@@ -3989,10 +3992,13 @@ static QString serializeSitesForSync(const ftpflow::SiteStore& store) {
         if (!e.encoding.isEmpty() && e.encoding != "auto")
             o.insert("encoding", e.encoding);
         if (!e.note.isEmpty()) o.insert("note", e.note);
-        // Include the password (from this scope's Credential Manager slot)
-        // so cloud restore can rehydrate credentials on a new device.
+        // Include the password and key passphrase (from this scope's
+        // Credential Manager slot) so cloud restore can rehydrate
+        // credentials on a new device.
         const QString pw = store.readPassword(e.name);
         if (!pw.isEmpty()) o.insert("password", pw);
+        const QString key = store.readKeyPassphrase(e.name);
+        if (!key.isEmpty()) o.insert("keyPassphrase", key);
         arr.append(o);
     }
     root.insert("sites", arr);
@@ -4062,9 +4068,12 @@ static int mergeDownloadedSites(ftpflow::SiteStore& store,
         if (e.host.isEmpty()) continue;   // skip malformed entries
         store.upsert(e);
 
-        // Passwords are written into THIS scope's credential namespace.
+        // Passwords and key passphrases are written into THIS scope's
+        // credential namespace.
         const QString pw = o.value("password").toString();
         if (!pw.isEmpty()) store.writePassword(name, pw);
+        const QString key = o.value("keyPassphrase").toString();
+        if (!key.isEmpty()) store.writeKeyPassphrase(name, key);
         ++added;
     }
     for (const QJsonValue& f : folderArr) {

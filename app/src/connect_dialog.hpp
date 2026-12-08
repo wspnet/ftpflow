@@ -84,6 +84,7 @@ private:
     QLineEdit* password_ = nullptr;
     QPlainTextEdit* note_ = nullptr;
     QLineEdit* keyPath_ = nullptr;
+    QLineEdit* keyPassphrase_ = nullptr;
     QLineEdit* startDir_ = nullptr;
     QLineEdit* pushCmd_ = nullptr;
     QLineEdit* sftpCmd_ = nullptr;
@@ -92,6 +93,7 @@ private:
     QPushButton* browseKeyBtn_ = nullptr;
     QPushButton* smartFillBtn_ = nullptr;
     QAction* revealPwAct_ = nullptr;   // password show/hide toggle
+    QAction* revealKeyAct_ = nullptr;  // key passphrase show/hide toggle
 };
 
 }  // namespace ftpflow

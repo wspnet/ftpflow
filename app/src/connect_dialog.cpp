@@ -292,7 +292,7 @@ void ConnectDialog::buildUi() {
     form->addRow("密码:", password_);
 
     keyPath_ = new QLineEdit(right);
-    keyPath_->setPlaceholderText("PEM 私钥路径（可选，SFTP）");
+    keyPath_->setPlaceholderText("PEM/OpenSSH 私钥路径（可选，SFTP）");
     browseKeyBtn_ = new QPushButton("浏览...", right);
     auto* keyRow = new QWidget(right);
     auto* keyLay = new QHBoxLayout(keyRow);
@@ -301,6 +301,23 @@ void ConnectDialog::buildUi() {
     keyLay->addWidget(keyPath_, 1);
     keyLay->addWidget(browseKeyBtn_);
     form->addRow("私钥:", keyRow);
+
+    // Private-key passphrase (for encrypted OpenSSH / PEM keys). Stored in
+    // the OS Credential Manager like the password, never in the site JSON.
+    keyPassphrase_ = new QLineEdit(right);
+    keyPassphrase_->setEchoMode(QLineEdit::Password);
+    keyPassphrase_->setPlaceholderText("私钥口令（加密私钥才需要，可选）");
+    revealKeyAct_ = keyPassphrase_->addAction(makeEyeIcon(false),
+                                              QLineEdit::TrailingPosition);
+    revealKeyAct_->setToolTip("显示口令");
+    connect(revealKeyAct_, &QAction::triggered, this, [this] {
+        const bool hidden = keyPassphrase_->echoMode() == QLineEdit::Password;
+        keyPassphrase_->setEchoMode(hidden ? QLineEdit::Normal
+                                           : QLineEdit::Password);
+        revealKeyAct_->setIcon(makeEyeIcon(!hidden));
+        revealKeyAct_->setToolTip(hidden ? "隐藏口令" : "显示口令");
+    });
+    form->addRow("私钥口令:", keyPassphrase_);
 
     form->addRow(makeSection("路径与高级"));
 
@@ -558,6 +575,7 @@ void ConnectDialog::onProtocolChanged(int index) {
     const QString otherDef = sftp ? QStringLiteral("21") : QStringLiteral("22");
     if (cur.isEmpty() || cur == otherDef) port_->setText(def);
     keyPath_->setEnabled(sftp);
+    keyPassphrase_->setEnabled(sftp);
     browseKeyBtn_->setEnabled(sftp);
     pushCmd_->setEnabled(sftp);
     sftpCmd_->setEnabled(sftp);
@@ -741,20 +759,34 @@ void ConnectDialog::onSaveSite() {
     // Editing an existing site: update it in place (rename supported, the
     // credential is carried to the new name). Otherwise insert a new site.
     if (!editingName_.isEmpty() && editingName_ != name) {
-        // Rename: drop the old entry, migrate its stored password.
+        // Rename: drop the old entry, migrate its stored password and key
+        // passphrase.
         const QString oldPw = store_->readPassword(editingName_);
+        const QString oldKey = store_->readKeyPassphrase(editingName_);
         store_->remove(editingName_);
         store_->erasePassword(editingName_);
+        store_->eraseKeyPassphrase(editingName_);
         store_->upsert(e);
         if (!password_->text().isEmpty()) {
             store_->writePassword(e.name, password_->text());
         } else if (!oldPw.isEmpty()) {
             store_->writePassword(e.name, oldPw);
         }
+        // Key passphrase: a non-empty field writes it (possibly a new
+        // value); an empty field re-uses the old one when present so a
+        // quick edit doesn't silently drop the passphrase.
+        if (!keyPassphrase_->text().isEmpty()) {
+            store_->writeKeyPassphrase(e.name, keyPassphrase_->text());
+        } else if (!oldKey.isEmpty()) {
+            store_->writeKeyPassphrase(e.name, oldKey);
+        }
     } else {
         store_->upsert(e);
         if (store_->save() && !password_->text().isEmpty()) {
             store_->writePassword(e.name, password_->text());
+        }
+        if (!keyPassphrase_->text().isEmpty()) {
+            store_->writeKeyPassphrase(e.name, keyPassphrase_->text());
         }
     }
     store_->save();
@@ -794,6 +826,7 @@ void ConnectDialog::onDeleteSite() {
         return;
     store_->remove(name);
     store_->erasePassword(name);
+    store_->eraseKeyPassphrase(name);
     store_->save();
     rebuildSiteTree(filter_ ? filter_->text() : QString());
 }
@@ -964,16 +997,19 @@ void ConnectDialog::onTreeItemChanged(QTreeWidgetItem* item, int column) {
                 return;
             }
         }
-        // Credentials are keyed by site name, so move the saved password to
-        // the new name exactly like the old dialog-based rename did.
+        // Credentials are keyed by site name, so move the saved password and
+        // key passphrase to the new name exactly like the dialog rename did.
         for (SiteEntry e : store_->sites()) {
             if (e.name != oldName) continue;
             const QString oldPw = store_->readPassword(oldName);
+            const QString oldKey = store_->readKeyPassphrase(oldName);
             store_->remove(oldName);
             store_->erasePassword(oldName);
+            store_->eraseKeyPassphrase(oldName);
             e.name = newName;
             store_->upsert(e);
             if (!oldPw.isEmpty()) store_->writePassword(e.name, oldPw);
+            if (!oldKey.isEmpty()) store_->writeKeyPassphrase(e.name, oldKey);
             break;
         }
         if (editingName_ == oldName) editingName_ = newName;
@@ -1031,6 +1067,11 @@ void ConnectDialog::loadSite(const SiteEntry& e) {
     }
     note_->setPlainText(e.note);
     keyPath_->setText(e.keyPath);
+    keyPassphrase_->setText(e.keyPassphrase);
+    if (revealKeyAct_) {
+        revealKeyAct_->setIcon(makeEyeIcon(false));
+        revealKeyAct_->setToolTip("显示口令");
+    }
     startDir_->setText(e.startDir);
     pushCmd_->setText(e.pushCmd);
     sftpCmd_->setText(e.sftpCmd);
@@ -1058,6 +1099,12 @@ void ConnectDialog::resetFormForNewSite(const QString& group) {
         revealPwAct_->setToolTip("隐藏密码");
     }
     keyPath_->clear();
+    keyPassphrase_->clear();
+    keyPassphrase_->setEchoMode(QLineEdit::Password);
+    if (revealKeyAct_) {
+        revealKeyAct_->setIcon(makeEyeIcon(false));
+        revealKeyAct_->setToolTip("显示口令");
+    }
     startDir_->clear();
     pushCmd_->clear();
     sftpCmd_->clear();
@@ -1096,9 +1143,11 @@ void ConnectDialog::duplicateSite(const QString& siteName) {
 
     // Copy the entry (credentials are carried over via Credential Manager).
     const QString pw = store_->readPassword(siteName);
+    const QString key = store_->readKeyPassphrase(siteName);
     src.name = newName;
     store_->upsert(src);
     if (!pw.isEmpty()) store_->writePassword(newName, pw);
+    if (!key.isEmpty()) store_->writeKeyPassphrase(newName, key);
     store_->save();
 
     rebuildSiteTree(filter_ ? filter_->text() : QString());
@@ -1137,6 +1186,8 @@ RemoteFsModel::ConnInfo ConnectDialog::connInfo() const {
     if (!keyPath_->text().trimmed().isEmpty()) {
         ci.ssh.privateKeyPem =
             readWholeFileStr(keyPath_->text().trimmed());
+        ci.ssh.privateKeyPassphrase =
+            keyPassphrase_->text().toStdString();
     }
     ci.startDir = startDir_->text().isEmpty()
         ? (ci.isSftp ? "." : "/")
