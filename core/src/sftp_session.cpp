@@ -566,10 +566,24 @@ SftpResult SftpSession::download(const std::string& remotePath,
     }
 
     impl_->progressTotal = resumeBytes;
-    {   // total = remote size (best effort; 0 = unknown)
+    {   // total = remote size (best effort; 0 = unknown). Some servers omit
+        // SIZE from the open handle's fstat, so also query the path
+        // explicitly via libssh2_sftp_stat as a fallback. Without a known
+        // total the UI can only show 0%, so this is what keeps the download
+        // progress bar alive on such servers.
         LIBSSH2_SFTP_ATTRIBUTES st{};
-        if (libssh2_sftp_fstat(h, &st) == 0 && (st.flags & LIBSSH2_SFTP_ATTR_SIZE)) {
+        bool haveSize = false;
+        if (libssh2_sftp_fstat(h, &st) == 0 &&
+            (st.flags & LIBSSH2_SFTP_ATTR_SIZE)) {
             impl_->progressTotal = st.filesize;
+            haveSize = true;
+        }
+        if (!haveSize) {
+            st = LIBSSH2_SFTP_ATTRIBUTES{};
+            if (libssh2_sftp_stat(impl_->sftp, remotePath.c_str(), &st) == 0 &&
+                (st.flags & LIBSSH2_SFTP_ATTR_SIZE)) {
+                impl_->progressTotal = st.filesize;
+            }
         }
     }
 

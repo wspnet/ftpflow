@@ -1523,6 +1523,12 @@ void TransferQueue::runJob(Job* job, int workerIndex) {
             tp.bytesMoved = resumePrefix + moved;
             tp.bytesTotal = resumePrefix + total;
         }
+        // If the backend could not learn the remote size (total == 0), keep
+        // the bar alive by treating the moved bytes as a floor. The percent
+        // is then approximate, but the user sees forward progress instead of
+        // a frozen 0% / empty speed field.
+        if (tp.bytesTotal == 0 && tp.bytesMoved > 0)
+            tp.bytesTotal = tp.bytesMoved;
         tp.bytesOnWire = tp.bytesMoved;
         tp.compressionRatio = 1.0;
         emitProgress();
