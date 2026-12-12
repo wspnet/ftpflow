@@ -566,24 +566,26 @@ SftpResult SftpSession::download(const std::string& remotePath,
     }
 
     impl_->progressTotal = resumeBytes;
-    {   // total = remote size (best effort; 0 = unknown). Some servers omit
-        // SIZE from the open handle's fstat, so also query the path
-        // explicitly via libssh2_sftp_stat as a fallback. Without a known
-        // total the UI can only show 0%, so this is what keeps the download
-        // progress bar alive on such servers.
+    {   // total = remote size (best effort; 0 = unknown). Query the handle's
+        // fstat first, and if that reports no SIZE, fall back to a path-level
+        // stat via SftpSession::size() (which already handles the non-blocking
+        // EAGAIN loop). Both must tolerate EAGAIN: on this non-blocking socket
+        // the first call often returns LIBSSH2_ERROR_EAGAIN, and treating that
+        // as "no size" is what previously left the progress bar at 0% / fake
+        // 100%. Without a known total the UI can only show byte count, so
+        // getting the size right is what keeps the percentage honest.
         LIBSSH2_SFTP_ATTRIBUTES st{};
-        bool haveSize = false;
-        if (libssh2_sftp_fstat(h, &st) == 0 &&
-            (st.flags & LIBSSH2_SFTP_ATTR_SIZE)) {
-            impl_->progressTotal = st.filesize;
-            haveSize = true;
+        int rc = libssh2_sftp_fstat(h, &st);
+        while (rc == LIBSSH2_ERROR_EAGAIN) {
+            if (!waitSocket(impl_->sock, false, 5000)) break;
+            rc = libssh2_sftp_fstat(h, &st);
         }
-        if (!haveSize) {
-            st = LIBSSH2_SFTP_ATTRIBUTES{};
-            if (libssh2_sftp_stat(impl_->sftp, remotePath.c_str(), &st) == 0 &&
-                (st.flags & LIBSSH2_SFTP_ATTR_SIZE)) {
-                impl_->progressTotal = st.filesize;
-            }
+        if (rc == 0 && (st.flags & LIBSSH2_SFTP_ATTR_SIZE)) {
+            impl_->progressTotal = st.filesize;
+        } else {
+            std::uint64_t sz = 0;
+            if (size(remotePath, &sz).ok() && sz > 0)
+                impl_->progressTotal = sz;
         }
     }
 
