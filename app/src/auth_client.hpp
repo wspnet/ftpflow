@@ -78,6 +78,12 @@ public:
     // Fire an async site-sync download: fetches the member's cloud site list.
     void fetchSites(const QString& baseUrl, const QString& token);
 
+    // Fire an async token validation. Hits the same authenticated endpoint as
+    // fetchSites but the caller only cares whether the bearer token is still
+    // valid (the reply body is ignored). Exactly one of verifyFinished /
+    // requestFailed fires per call.
+    void verifyToken(const QString& baseUrl, const QString& token);
+
 signals:
     void loginFinished(const ftpflow::AuthResult& result);
     void registerFinished(const ftpflow::AuthResult& result);
@@ -85,6 +91,9 @@ signals:
     // `sitesJson` is the decrypted JSON array string (download) or empty.
     void syncFinished(bool ok, const QString& message, const QString& sitesJson);
     void fetchFinished(bool ok, const QString& message, const QString& sitesJson);
+    // Token validation result: ok=false means the bearer is expired/invalid
+    // (business failure or non-2xx). `message` is a user-facing reason.
+    void verifyFinished(bool ok, const QString& message);
     // A transport/network error (timeout, DNS, connection refused, non-2xx
     // with unparseable body). `what` is a user-facing message.
     void requestFailed(const QString& what);

@@ -55,7 +55,12 @@ struct AuthResult;
 class MainWindow : public QMainWindow {
     Q_OBJECT
 public:
-    explicit MainWindow(QWidget* parent = nullptr);
+    // `anotherInstanceRunning` is true when a second window was launched
+    // while the first is still alive. In that case the shared transfer
+    // journal must NOT be restored -- otherwise this window would "adopt"
+    // the first window's in-flight transfers.
+    explicit MainWindow(QWidget* parent = nullptr,
+                        bool anotherInstanceRunning = false);
     ~MainWindow() override;
 
 protected:
@@ -113,6 +118,9 @@ private slots:
     void onStartupUnlock();    // deferred startup verification (after show)
     void onUnlockReloginFinished(const ftpflow::AuthResult& r);
     void refreshAccountButton();
+    // Startup token validation result: valid -> proceed to sync sites;
+    // invalid -> drop to guest and prompt for re-login.
+    void onVerifyFinished(bool ok, const QString& message);
     // Two-way site sync after login: push local sites to the cloud, then
     // pull the cloud copy back and merge it into the local store.
     void startSiteSync();
@@ -330,6 +338,10 @@ private:
     bool requirePasswordOnStartup_ = false;
     bool sessionLocked_ = false;
     bool journalRestored_ = false;
+    // True when this window is a second instance (another ftpflow is already
+    // running). Suppresses journal recovery so we never adopt the live
+    // instance's in-flight transfers.
+    bool anotherInstanceRunning_ = false;
     // Guest sites (with passwords) captured at login, awaiting upload into
     // this member's cloud slot. Cleared only after a successful push.
     QString pendingGuestSitesJson_;
@@ -420,6 +432,8 @@ private:
         TransferState state = TransferState::Queued;
         double pct = 0.0;
         double speedBps = 0.0;   // latest instantaneous speed (for ETA)
+        std::uint64_t bytesMoved = 0;  // raw transferred bytes (for unknown-size)
+        std::uint64_t bytesTotal = 0;  // raw total; 0 = size unknown
         qint64 startedAtMs = 0;  // monotonic clock when the job went Running
         bool paused = false;
     };

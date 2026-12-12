@@ -16,7 +16,8 @@ enum class Kind : int {
     Login = 1,
     Register = 2,
     SyncUpload = 3,
-    SyncDownload = 4
+    SyncDownload = 4,
+    Verify = 5
 };
 
 // Build the full endpoint URL from a base URL the user may have typed with
@@ -147,6 +148,11 @@ void AuthClient::fetchSites(const QString& baseUrl, const QString& token) {
         static_cast<int>(Kind::SyncDownload), token);
 }
 
+void AuthClient::verifyToken(const QString& baseUrl, const QString& token) {
+    get(endpoint(baseUrl, "/api/account/site-sync"),
+        static_cast<int>(Kind::Verify), token);
+}
+
 void AuthClient::onReplyFinished(QNetworkReply* reply, int kind) {
     reply->deleteLater();
     const QByteArray body = reply->readAll();
@@ -176,12 +182,25 @@ void AuthClient::onReplyFinished(QNetworkReply* reply, int kind) {
             // Download response: {success, message, sites, updatedAt}.
             const QString sites = parseSitesField(body);
             emit fetchFinished(r.success, r.message, sites);
+        } else if (kind == static_cast<int>(Kind::Verify)) {
+            // Validation response: only success/message matter.
+            emit verifyFinished(r.success, r.message);
         }
         return;
     }
 
     // Non-2xx: surface the server error. Prefer a parsed business message,
     // else fall back to the HTTP status line.
+    if (kind == static_cast<int>(Kind::Verify)) {
+        // A non-2xx (e.g. 401/403 for an expired token) means the token is
+        // invalid -- report it through the verify signal, not as a generic
+        // transport failure, so the caller can prompt for re-login.
+        const QString why = (parsed && !r.message.isEmpty())
+                                ? r.message
+                                : QStringLiteral("登录已失效（HTTP %1）").arg(http);
+        emit verifyFinished(false, why);
+        return;
+    }
     if (parsed && !r.message.isEmpty()) {
         emit requestFailed(r.message);
     } else {

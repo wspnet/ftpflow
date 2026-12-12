@@ -166,6 +166,16 @@ QString humanSpeed(double bps) {
     return QString::number(bps / (1024.0 * 1024.0), 'f', 2) + " MiB/s";
 }
 
+QString humanSize(double bytes) {
+    if (bytes < 0) bytes = 0;
+    if (bytes < 1024.0) return QString::number(bytes, 'f', 0) + " B";
+    if (bytes < 1024.0 * 1024.0)
+        return QString::number(bytes / 1024.0, 'f', 1) + " KiB";
+    if (bytes < 1024.0 * 1024.0 * 1024.0)
+        return QString::number(bytes / (1024.0 * 1024.0), 'f', 2) + " MiB";
+    return QString::number(bytes / (1024.0 * 1024.0 * 1024.0), 'f', 2) + " GiB";
+}
+
 // "HH:MM:SS" for elapsed/remaining time, collapsing to "MM:SS" under an hour
 // and "Ns" under a minute (FileZilla-style compact ETA).
 QString humanDuration(qint64 sec) {
@@ -321,7 +331,8 @@ static int mergeDownloadedSites(ftpflow::SiteStore& store,
                                 const QString& payload,
                                 bool overwriteExisting);
 
-MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
+MainWindow::MainWindow(QWidget* parent, bool anotherInstanceRunning)
+    : QMainWindow(parent), anotherInstanceRunning_(anotherInstanceRunning) {
     // Frameless window with a custom title bar (XTerminal-style). Keep the
     // native resize capability via WM_NCHITTEST in nativeEvent().
     setWindowFlags(Qt::Window | Qt::FramelessWindowHint);
@@ -420,6 +431,8 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
             &MainWindow::onFetchFinished);
     connect(syncClient_, &AuthClient::loginFinished, this,
             &MainWindow::onUnlockReloginFinished);
+    connect(syncClient_, &AuthClient::verifyFinished, this,
+            &MainWindow::onVerifyFinished);
     connect(syncClient_, &AuthClient::requestFailed, this,
             [this](const QString& what) {
                 statusBar()->showMessage(
@@ -441,11 +454,17 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
         siteSyncTimer_->start();
     });
 
-    // A restored (unlocked) member session also syncs on launch so cloud
-    // changes made on another device show up without a manual re-login.
+    // A restored (unlocked) member session re-validates its token on launch:
+    // only a still-valid login proceeds to sync sites, so cloud changes made
+    // on another device show up without a manual re-login, while an expired
+    // token drops to the guest list and prompts for re-login instead of
+    // silently showing stale data.
     if (haveSession && !sessionLocked_) {
         QTimer::singleShot(900, this, [this] {
-            if (!memberToken_.isEmpty() && !sessionLocked_) startSiteSync();
+            if (memberToken_.isEmpty() || sessionLocked_ || !syncClient_)
+                return;
+            statusBar()->showMessage("正在验证登录状态…", 3000);
+            syncClient_->verifyToken(memberBaseUrl_, memberToken_);
         });
     }
     if (sessionLocked_)
@@ -505,8 +524,13 @@ MainWindow::MainWindow(QWidget* parent) : QMainWindow(parent) {
     // journal drops credentials; re-supply them from the saved site. This is
     // deferred to the event loop (restoreJournal) so restored jobs never
     // start while the window is still under construction.
-    queue_->setJournal(TransferJournal::defaultPath());
-    QTimer::singleShot(0, this, [this] { restoreJournal(); });
+    // A SECOND instance must not touch the shared journal at all: the first
+    // (live) instance owns it, and restoring here would "adopt" transfers
+    // that are already running in that window.
+    if (!anotherInstanceRunning_) {
+        queue_->setJournal(TransferJournal::defaultPath());
+        QTimer::singleShot(0, this, [this] { restoreJournal(); });
+    }
 
     // One-shot reconnect after a transport drop.
     reconnectTimer_ = new QTimer(this);
@@ -3225,6 +3249,8 @@ void MainWindow::refreshTransferItem(std::uint64_t jobId,
             ? 100.0 * (double)ev->progress.bytesMoved /
                   (double)ev->progress.bytesTotal
             : 0.0;
+        ui.bytesMoved = ev->progress.bytesMoved;
+        ui.bytesTotal = ev->progress.bytesTotal;
         ui.speedBps = ev->progress.speedBytesPerSec;
         if (ev->kind == TransferEvent::Kind::Started) {
             ui.state = TransferState::Running;
@@ -3286,6 +3312,18 @@ void MainWindow::refreshTransferItem(std::uint64_t jobId,
         if (effectivePaused) {
             line2 = QString("目标 %1 · %2 · %3 · 已暂停 (%4%)")
                 .arg(dest).arg(modeStr).arg(priorityStr).arg(ui.pct, 0, 'f', 1);
+        } else if (ui.bytesTotal == 0) {
+            // Remote size unknown: there is no honest percentage, so show the
+            // transferred byte count instead of a fake 0% or 100%.
+            line2 = QString("目标 %1 · %2 · %3 · 已传 %4")
+                .arg(dest).arg(modeStr).arg(priorityStr)
+                .arg(humanSize((double)ui.bytesMoved));
+            if (ev && (ev->kind == TransferEvent::Kind::Progress ||
+                       ev->kind == TransferEvent::Kind::Finished)) {
+                const QString spd = humanSpeed(ev->progress.speedBytesPerSec);
+                if (!spd.isEmpty()) line2 += "  " + spd;
+            }
+            if (!timing.isEmpty()) line2 += " · " + timing;
         } else {
             line2 = QString("目标 %1 · %2 · %3 · %4%")
                 .arg(dest).arg(modeStr).arg(priorityStr).arg(ui.pct, 0, 'f', 1);
@@ -3333,8 +3371,16 @@ void MainWindow::refreshTransferItem(std::uint64_t jobId,
         auto* row = dynamic_cast<TransferRowWidget*>(w);
         if (row) {
             QProgressBar* bar = row->bar();
-            bar->setValue((int)(ui.pct * 10.0));
-            bar->setFormat(QString("%1%").arg(ui.pct, 0, 'f', 0));
+            if (ui.state == TransferState::Running && ui.bytesTotal == 0) {
+                // Unknown total: an indeterminate bar signals "working" without
+                // lying about a percentage.
+                bar->setRange(0, 0);
+                bar->setFormat("");
+            } else {
+                bar->setRange(0, 1000);
+                bar->setValue((int)(ui.pct * 10.0));
+                bar->setFormat(QString("%1%").arg(ui.pct, 0, 'f', 0));
+            }
             // Upload = teal, download = blue, done = green, fail = red,
             // paused = gray.
             QString chunk;
@@ -3715,6 +3761,15 @@ void MainWindow::onAccountMenu() {
     QAction* forumAct = menu.addAction("讨论社区");
     menu.addSeparator();
 
+    // Manual site sync: the automatic sync runs on login and on a 1.2s
+    // debounce after edits, but the user can't tell when it happens -- this
+    // gives an explicit "sync now" that pulls the cloud copy, merges, and
+    // pushes the result back.
+    QAction* syncNowAct = menu.addAction("立即同步站点");
+    syncNowAct->setIcon(makeAvatarIcon(16));
+    syncNowAct->setToolTip(
+        "手动同步站点：从云端拉取并合并站点列表，再推送回云端");
+
     // Member-only preference: ask for the account password on every launch.
     QAction* requirePwAct = menu.addAction("每次启动要求验证密码");
     requirePwAct->setCheckable(true);
@@ -3731,6 +3786,8 @@ void MainWindow::onAccountMenu() {
     else if (chosen == switchAct) onSwitchAccount();
     else if (chosen == requirePwAct)
         onToggleRequirePassword(requirePwAct->isChecked());
+    else if (chosen == syncNowAct)
+        startSiteSync();
     else if (chosen == siteAct || chosen == docAct || chosen == forumAct)
         statusBar()->showMessage(
             QString("「%1」功能即将上线").arg(chosen->text()), 4000);
@@ -3963,6 +4020,37 @@ void MainWindow::onUnlockReloginFinished(const AuthResult& r) {
     if (!r.success || r.token.isEmpty() || sessionLocked_) return;
     memberToken_ = r.token;
     QSettings().setValue("member/token", r.token);
+}
+
+void MainWindow::onVerifyFinished(bool ok, const QString& message) {
+    // A reply that arrived after we logged out / switched account / locked is
+    // stale -- ignore it.
+    if (memberToken_.isEmpty() || sessionLocked_) return;
+
+    if (ok) {
+        // Token is still valid: proceed with the normal two-way site sync.
+        startSiteSync();
+        return;
+    }
+
+    // Token expired or rejected: clear the saved session and drop to the
+    // guest list so no member data is shown on a dead login, then prompt to
+    // sign back in.
+    statusBar()->showMessage(
+        QString("登录已失效：%1").arg(message.isEmpty() ? "请重新登录" : message),
+        6000);
+    QMessageBox box(QMessageBox::Warning, QStringLiteral("登录已失效"),
+                    QStringLiteral("您的登录状态已过期，请重新登录以继续使用会员站点。"),
+                    QMessageBox::Ok, this);
+    box.setInformativeText(message.isEmpty() ? QString()
+                                             : QStringLiteral("原因：%1").arg(message));
+    box.exec();
+    clearMemberSession();
+    sessionLocked_ = false;
+    memberScope_.clear();
+    switchSiteScope(QString());
+    refreshAccountButton();
+    onLogin();
 }
 
 void MainWindow::onOpenMemberCenter() {

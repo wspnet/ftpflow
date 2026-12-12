@@ -60,12 +60,29 @@ int main(int argc, char** argv) {
     QApplication::setApplicationName("ftpflow");
     QApplication::setOrganizationName("ftpflow");
 
+    // Single-instance detection: the durable transfer journal lives in a
+    // shared %APPDATA% file, so a second window would otherwise see and
+    // "restore" the first window's still-running transfers. When another
+    // ftpflow instance is already running, hand that fact to MainWindow so it
+    // skips journal recovery -- only a fresh launch (no live instance) may
+    // restore in-flight transfers.
+    bool anotherInstanceRunning = false;
+#ifdef Q_OS_WIN
+    {
+        // Named mutex held for the lifetime of this process. The handle is
+        // leaked on purpose: the OS releases it when the process exits, which
+        // is exactly what makes the "was another instance alive?" check work.
+        CreateMutexW(nullptr, FALSE, L"ftpflow.SingleInstance");
+        anotherInstanceRunning = (GetLastError() == ERROR_ALREADY_EXISTS);
+    }
+#endif
+
     // A consistent, XTerminal-inspired dark theme across all platforms.
     QApplication::setStyle(QStyleFactory::create("Fusion"));
     ftpflow::applyDarkTheme(app);
     ftpflow::prewarmFileIcons();
 
-    ftpflow::MainWindow win;
+    ftpflow::MainWindow win(nullptr, anotherInstanceRunning);
     win.resize(1180, 720);
 
     // Round the corners of every dialog that opens during the session so the
