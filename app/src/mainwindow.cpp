@@ -108,6 +108,70 @@ namespace ftpflow {
 
 namespace {
 
+// ---- Resizable file-list headers ------------------------------------------
+// Both file lists used Stretch for the name column and Fixed for the rest,
+// which makes every divider immovable. Interactive sections let the user
+// drag a divider in the header to resize that column. A small helper keeps
+// the name column absorbing the leftover width (the old Stretch look) until
+// the user drags the name column's own divider -- after that the manual
+// width wins and the view may show a horizontal scrollbar / empty space.
+class ResizableHeaderHelper : public QObject {
+public:
+    explicit ResizableHeaderHelper(QTableView* view)
+        : QObject(view), view_(view), header_(view->horizontalHeader()) {
+        view_->installEventFilter(this);
+        connect(header_, &QHeaderView::sectionResized, this,
+                &ResizableHeaderHelper::onSectionResized);
+    }
+
+    bool eventFilter(QObject* watched, QEvent* event) override {
+        if (event->type() == QEvent::Resize || event->type() == QEvent::Show)
+            fitName();
+        return QObject::eventFilter(watched, event);
+    }
+
+private:
+    void onSectionResized(int logicalIndex, int, int) {
+        if (syncing_) return;
+        if (logicalIndex == 0) {
+            nameManual_ = true;   // respect a hand-picked name width
+        } else if (!nameManual_) {
+            fitName();
+        }
+    }
+
+    void fitName() {
+        if (syncing_ || nameManual_) return;
+        int others = 0;
+        for (int c = 1; c < header_->count(); ++c)
+            others += header_->sectionSize(c);
+        const int want = view_->viewport()->width() - others;
+        if (want < header_->minimumSectionSize()) return;
+        if (header_->sectionSize(0) == want) return;
+        syncing_ = true;
+        header_->resizeSection(0, want);
+        syncing_ = false;
+    }
+
+    QTableView* view_ = nullptr;
+    QHeaderView* header_ = nullptr;
+    bool nameManual_ = false;
+    bool syncing_ = false;
+};
+
+void makeHeaderResizable(QTableView* view) {
+    QHeaderView* hh = view->horizontalHeader();
+    for (int c = 0; c < hh->count(); ++c)
+        hh->setSectionResizeMode(c, QHeaderView::Interactive);
+    hh->setStretchLastSection(false);
+    hh->setCascadingSectionResizes(false);
+    hh->setMinimumSectionSize(40);
+    view->setColumnWidth(1, 90);
+    view->setColumnWidth(2, 160);   // 文件类型
+    view->setColumnWidth(3, 150);   // 修改时间
+    new ResizableHeaderHelper(view);   // owned by the view
+}
+
 // ---- Identity / session helpers ------------------------------------------
 
 // A stable, filesystem-safe scope key for a member account. userId is
@@ -877,13 +941,7 @@ void MainWindow::buildUi() {
     left_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     left_->setItemDelegateForColumn(0, nameDelegate_);
     left_->setSortingEnabled(true);
-    left_->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
-    left_->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Fixed);
-    left_->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Fixed);
-    left_->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Fixed);
-    left_->setColumnWidth(1, 90);
-    left_->setColumnWidth(2, 160);   // 文件类型
-    left_->setColumnWidth(3, 150);   // 修改时间
+    makeHeaderResizable(left_);
     // 隐藏"压缩判定"列（本地列表只展示名称/大小/类型/修改时间）
     left_->hideColumn(LocalFsModel::ColVerdict);
     left_->verticalHeader()->hide();
@@ -1334,15 +1392,9 @@ MainWindow::RemoteTab* MainWindow::addRemoteTab() {
     tab->table->setEditTriggers(QAbstractItemView::NoEditTriggers);
     tab->table->setItemDelegateForColumn(0, nameDelegate_);
     tab->table->setSortingEnabled(true);
-    tab->table->horizontalHeader()->setSectionResizeMode(0, QHeaderView::Stretch);
-    // Give the size and modified-time columns a fixed, visible width instead
-    // of letting the name column swallow the whole width.
-    tab->table->horizontalHeader()->setSectionResizeMode(1, QHeaderView::Fixed);
-    tab->table->horizontalHeader()->setSectionResizeMode(2, QHeaderView::Fixed);
-    tab->table->horizontalHeader()->setSectionResizeMode(3, QHeaderView::Fixed);
-    tab->table->setColumnWidth(1, 90);
-    tab->table->setColumnWidth(2, 160);   // 文件类型
-    tab->table->setColumnWidth(3, 150);   // 修改时间
+    // Every header divider is draggable; the name column keeps absorbing the
+    // leftover width until the user resizes it by hand.
+    makeHeaderResizable(tab->table);
     tab->table->verticalHeader()->hide();
     tab->table->horizontalHeader()->setSortIndicator(0, Qt::AscendingOrder);
     pageLay->addWidget(remoteBar);
@@ -1955,6 +2007,9 @@ void MainWindow::onRemoteContextMenu(RemoteTab& tab, const QPoint& pos) {
         const std::string p = tab.model->pathAt(idx);
         const bool isDir = tab.model->isDir(idx);
         tab.model->computeDirSize(p, isDir);
+        // Remember WHICH model owns the scan (tabs can be switched) and show
+        // its stop button until opFinished/opFailed drains the busy state.
+        setDuScanActive(tab.model, true);
     } else if (chosen == copyNameAction) {
         if (idx.isValid()) {
             QApplication::clipboard()->setText(
@@ -2297,6 +2352,42 @@ void MainWindow::renameLocalSelected() {
 // shows a status-bar message plus a small indeterminate progress bar until
 // opFinished / opFailed arrives.
 
+// Dedicated brake for the (potentially long) streaming size scan. Kept in
+// the status bar next to the busy indicator, and only visible while a scan
+// is in flight. The global 紧急停止 action also flips the same model token.
+void MainWindow::setDuScanActive(RemoteFsModel* model, bool active) {
+    if (!active) {
+        if (stopDuBtn_) stopDuBtn_->hide();
+        duScanModel_ = nullptr;
+        return;
+    }
+    duScanModel_ = model;
+    if (!stopDuBtn_) {
+        stopDuBtn_ = new QPushButton("停止统计", this);
+        stopDuBtn_->setObjectName("stopDuBtn");
+        // QStatusBar is only ~24px tall. A fixed 20px height clips bold CJK
+        // glyphs (the default QPushButton frame + padding eat the rest), so
+        // use a flat borderless style and let the button take its sizeHint.
+        stopDuBtn_->setStyleSheet(
+            "QPushButton#stopDuBtn { color: #ff8a80; font-weight: bold; "
+            "border: none; background: transparent; padding: 0px 8px; }"
+            "QPushButton#stopDuBtn:hover { color: #ffb4a8; }"
+            "QPushButton#stopDuBtn:disabled { color: #8a7370; }");
+        stopDuBtn_->setToolTip(
+            "立即停止正在进行的目录大小统计（也可用紧急停止 Ctrl+Shift+X）");
+        if (statusBar()->minimumHeight() < 24)
+            statusBar()->setMinimumHeight(24);
+        statusBar()->addPermanentWidget(stopDuBtn_);
+        connect(stopDuBtn_, &QPushButton::clicked, this, [this] {
+            if (duScanModel_) duScanModel_->cancelDirSize();
+            stopDuBtn_->setEnabled(false);  // one shot; the result hides it
+            statusBar()->showMessage("正在停止统计…", 3000);
+        });
+    }
+    stopDuBtn_->setEnabled(true);
+    stopDuBtn_->show();
+}
+
 void MainWindow::beginRemoteOp(const QString& message) {
     ++opBusyCount_;
     if (!opBusy_) {
@@ -2321,6 +2412,9 @@ void MainWindow::updateRemoteOp(const QString& message) {
 void MainWindow::endRemoteOp(const QString& message, bool ok) {
     if (opBusyCount_ > 0) --opBusyCount_;
     if (opBusyCount_ == 0 && opBusy_) opBusy_->hide();
+    // The du brake is tied to the scan, not to a tab: once every remote op
+    // has drained, the scan is over and the button must disappear.
+    if (opBusyCount_ == 0) setDuScanActive(nullptr, false);
     if (message.isEmpty()) return;
     if (ok) {
         statusBar()->showMessage(message, 5000);
@@ -4728,6 +4822,9 @@ void MainWindow::onEmergencyStop() {
     // invalidate pending scans, stop live jobs in one lock, and make sure a
     // restart does not resurrect the batch from the journal.
     ++queueStopEpoch_;
+    // A running size scan is a cooperative walk, not a queue job: flip its
+    // token too, so 紧急停止 / Ctrl+Shift+X really stops everything.
+    if (duScanModel_) duScanModel_->cancelDirSize();
     for (const auto& flag : treeAbortFlags_) {
         if (flag) flag->store(true);
     }

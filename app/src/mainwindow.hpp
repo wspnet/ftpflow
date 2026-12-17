@@ -315,6 +315,12 @@ private:
     // The bar is only created on first use and stays hidden otherwise.
     QProgressBar* opBusy_ = nullptr;
     int opBusyCount_ = 0;   // concurrent ops across tabs
+    // A size scan streams through the model's worker and can take minutes.
+    // Give it a dedicated, lightweight brake in the status bar (the global
+    // 紧急停止 remains a fallback). QPointer guards against a closed tab.
+    QPushButton* stopDuBtn_ = nullptr;
+    QPointer<RemoteFsModel> duScanModel_;
+    void setDuScanActive(RemoteFsModel* model, bool active);
     void beginRemoteOp(const QString& message);
     void updateRemoteOp(const QString& message);
     void endRemoteOp(const QString& message, bool ok);

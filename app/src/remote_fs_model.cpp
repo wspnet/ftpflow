@@ -291,9 +291,15 @@ void RemoteFsModel::uploadFile(const std::string& localPath,
     pushTask(std::move(t));
 }
 
+void RemoteFsModel::cancelDirSize() {
+    duCancel_.store(true, std::memory_order_relaxed);
+}
+
 void RemoteFsModel::computeDirSize(const std::string& remotePath,
                                    bool isDir) {
     if (!connected_) return;
+    // A fresh scan clears any stale stop request from the previous one.
+    duCancel_.store(false, std::memory_order_relaxed);
     Task t;
     t.kind = Task::Kind::Du;
     t.remotePath = remotePath;
@@ -738,7 +744,11 @@ void RemoteFsModel::workerLoop() {
                     this, [this, msg] { emit opProgress(msg); },
                     Qt::QueuedConnection);
             };
-            if (!t.isDir) {
+            // A stop that arrived while this task was still queued: skip the
+            // work entirely and report a clean, zero-cost cancellation.
+            if (duCancel_.load(std::memory_order_relaxed)) {
+                dr.canceled = true;
+            } else if (!t.isDir) {
                 // Single file: one stat round-trip, no walk.
                 std::uint64_t n = 0;
                 if (sftp) {
@@ -755,19 +765,38 @@ void RemoteFsModel::workerLoop() {
                     dr.files = 1;
                 }
             } else if (sftp) {
-                dr = duRemote(*sftp, t.remotePath, reportProgress);
+                dr = duRemote(*sftp, t.remotePath, reportProgress, &duCancel_);
             } else if (ftp) {
-                dr = duRemote(*ftp, t.remotePath, reportProgress);
+                dr = duRemote(*ftp, t.remotePath, reportProgress, &duCancel_);
             } else {
                 error = "会话未连接";
             }
             if (error.empty() && !dr.error.empty()) error = "统计失败: " + dr.error;
-            if (error.empty() && dr.canceled) error = "统计已取消";
-            if (error.empty())
-                summary = QString("共 %1 个文件，%2 个文件夹，占用 %3")
-                              .arg(static_cast<qulonglong>(dr.files))
-                              .arg(static_cast<qulonglong>(dr.dirs))
-                              .arg(humanSize(dr.bytes));
+            if (error.empty()) {
+                if (dr.canceled) {
+                    // The user asked for this: keep the partial numbers and
+                    // finish as a normal (non-error) result instead of
+                    // throwing them away with an "操作失败" message.
+                    summary = QString("已停止统计（扫描到 %1 个文件，占用 %2）")
+                                  .arg(static_cast<qulonglong>(dr.files))
+                                  .arg(humanSize(dr.bytes));
+                } else {
+                    summary = QString("共 %1 个文件，%2 个文件夹，占用 %3")
+                                  .arg(static_cast<qulonglong>(dr.files))
+                                  .arg(static_cast<qulonglong>(dr.dirs))
+                                  .arg(humanSize(dr.bytes));
+                    // A nested directory that could not be listed (e.g. a
+                    // transient 425) is best-effort in walkRemoteTree: show
+                    // the partial totals with a note rather than failing the
+                    // whole measurement and discarding what we collected.
+                    if (!dr.warning.empty()) {
+                        QString w = QString::fromStdString(dr.warning);
+                        if (w.size() > 160) w = w.left(160) + "...";
+                        summary += QString("（部分目录未统计，结果为下限：%1）")
+                                       .arg(w);
+                    }
+                }
+            }
             const bool lost = !error.empty() &&
                 ((sftp && sftp->connectionLost()) ||
                  (ftp && ftp->connectionLost()));

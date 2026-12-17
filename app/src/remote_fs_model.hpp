@@ -7,6 +7,7 @@
 
 #include <QtCore/QAbstractTableModel>
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -115,6 +116,10 @@ public:
     // whether to walk a tree or just stat a single file. Progress streams
     // through opProgress() (throttled by the worker).
     void computeDirSize(const std::string& remotePath, bool isDir);
+    // Force-stop an in-flight size scan. Thread-safe (UI thread -> worker):
+    // flips the cooperative token the streaming du walk polls per entry.
+    // The scan reports the partial totals collected before the stop.
+    void cancelDirSize();
 
     int rowCount(const QModelIndex& parent = {}) const override;
     int columnCount(const QModelIndex& parent = {}) const override;
@@ -212,6 +217,10 @@ private:
     // dimmed/italic so the user immediately sees WHICH entries the running
     // delete is working on. Cleared when the follow-up listing lands.
     std::set<std::string> pendingRemove_;
+
+    // Cooperative cancel token for the running du walk. Written by
+    // cancelDirSize() on the UI thread, polled on the worker thread.
+    std::atomic<bool> duCancel_{false};
 
     // Worker machinery.
     std::thread worker_;
