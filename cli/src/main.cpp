@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <string>
 #include <vector>
 
@@ -15,6 +16,7 @@
 #endif
 
 #include "ftpflow/compress_decide.hpp"
+#include "ftpflow/du.hpp"
 #include "ftpflow/ftp_session.hpp"
 #include "ftpflow/sftp_session.hpp"
 #include "ftpflow/transfer_queue.hpp"
@@ -748,6 +750,96 @@ int cmdSftp(const std::vector<std::string>& a) {
     return 2;
 }
 
+// du <ftp|sftp> <host[:port]> <user> <password|-> [--key <path>] [<dir>]
+//   Sums every file under a remote directory without transferring data.
+//   The scan is metadata-only (FTP LIST / SFTP readdir), streamed so the
+//   memory footprint is O(1) regardless of tree size; a SIGINT-visible
+//   cancel is not wired into the CLI, so the scan runs to completion.
+//   `<dir>` defaults to "/" for FTP and "." for SFTP.
+int cmdDu(const std::vector<std::string>& a) {
+    if (a.size() < 4) {
+        std::fprintf(stderr,
+            "usage: ftpcli du <ftp|sftp> <host[:port]> <user> <password|-> "
+            "[--key <path>] [<dir>]\n"
+            "  sums file sizes under a remote directory (metadata-only)\n"
+            "  password '-' = anonymous default (ftp) / key-auth (sftp)\n");
+        return 2;
+    }
+    const std::string& proto = a[0];
+    if (proto != "ftp" && proto != "sftp") {
+        std::fprintf(stderr, "du: unknown protocol %s (want ftp or sftp)\n",
+                     proto.c_str());
+        return 2;
+    }
+    ftpflow::FtpOptions fopt;
+    ftpflow::SshEndpoint ep;
+    fopt.host = ep.host = a[1];
+    fopt.user = ep.user = a[2];
+    fopt.password = ep.password = a[3];
+    const std::size_t colon = fopt.host.rfind(':');
+    if (colon != std::string::npos && colon + 1 < fopt.host.size()) {
+        fopt.port = ep.port = static_cast<std::uint16_t>(
+            std::atoi(fopt.host.c_str() + colon + 1));
+        fopt.host = ep.host = fopt.host.substr(0, colon);
+    }
+    std::string dir = proto == "ftp" ? "/" : ".";
+    for (std::size_t i = 4; i < a.size(); ++i) {
+        if (a[i] == "--key" && i + 1 < a.size()) {
+            ep.privateKeyPem = readWholeFile(a[++i]);
+            if (ep.privateKeyPem.empty()) {
+                std::fprintf(stderr, "du: cannot read key file %s\n", a[i].c_str());
+                return 2;
+            }
+        } else {
+            dir = a[i];
+        }
+    }
+
+    // Throttled progress: report at most ~8 times a second so a huge tree
+    // prints a live counter instead of spamming stdout.
+    ftpflow::DuProgress progress = [last = std::time(nullptr)](std::uint64_t f,
+                                                               std::uint64_t b) mutable {
+        const std::time_t now = std::time(nullptr);
+        if (now == last) return;
+        last = now;
+        std::fprintf(stderr, "\r%llu files, %llu bytes...",
+                     static_cast<unsigned long long>(f),
+                     static_cast<unsigned long long>(b));
+    };
+
+    ftpflow::DuResult r;
+    if (proto == "sftp") {
+        ftpflow::SftpSession sftp(ftpflow::HostKeyPolicy::AcceptNew);
+        std::string acceptedKey;
+        ftpflow::SftpResult open = sftp.open(ep, {}, &acceptedKey);
+        if (!open.ok()) {
+            std::fprintf(stderr, "sftp open failed [%s]: %s\n",
+                         ftpflow::sftpStatusName(open.status), open.message.c_str());
+            return 1;
+        }
+        r = ftpflow::duRemote(sftp, dir, progress);
+    } else {
+        ftpflow::FtpSession ftp;
+        ftpflow::FtpResult open = ftp.open(fopt);
+        if (!open.ok()) {
+            std::fprintf(stderr, "ftp open failed [%s]: %s\n",
+                         ftpflow::ftpStatusName(open.status), open.message.c_str());
+            return 1;
+        }
+        r = ftpflow::duRemote(ftp, dir, progress);
+    }
+    std::fprintf(stderr, "\n");
+    if (!r.error.empty()) {
+        std::fprintf(stderr, "du failed: %s\n", r.error.c_str());
+        return 1;
+    }
+    std::printf("%llu files, %llu dirs, %llu bytes\n",
+                static_cast<unsigned long long>(r.files),
+                static_cast<unsigned long long>(r.dirs),
+                static_cast<unsigned long long>(r.bytes));
+    return 0;
+}
+
 // queue <ftp|sftp|ssh> <host[:port]> <user> <pw|-> [--key K] [--workers N]
 //       [--level N] [--cmd T] [--store] [--resume] [--ftz] [--down] [-r]
 //       [--conflict smart|overwrite|skip]
@@ -969,6 +1061,8 @@ int main(int argc, char** argv) {
             "  ftpcli info <dir>                      directory listing smoke test\n"
             "  ftpcli ftp ls|size|get|put <host> ...  FTP smoke surface\n"
             "  ftpcli sftp ls|size|get|put <host> ... [--key K]  SFTP surface\n"
+            "  ftpcli du <ftp|sftp> <host> <user> <pw|-> [--key K] [<dir>]\n"
+            "                         sum a remote directory's total size\n"
             "  ftpcli ssh exec <host[:port]> <user> <password> <cmd...>\n"
             "  ftpcli ssh push <host> <user> <pw|-> [--key K] [--level N]\n"
             "                   [--cmd T] <local> <remote>   zstd exec-channel push\n"
@@ -990,6 +1084,7 @@ int main(int argc, char** argv) {
     if (cmd == "info") return cmdInfo(rest);
     if (cmd == "ftp") return cmdFtp(rest);
     if (cmd == "sftp") return cmdSftp(rest);
+    if (cmd == "du") return cmdDu(rest);
     if (cmd == "queue") return cmdQueue(rest);
     if (cmd == "zdecode") return cmdZdecode(rest);
     if (cmd == "ssh") {

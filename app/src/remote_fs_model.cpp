@@ -19,6 +19,7 @@
 #include <functional>
 
 #include "ftpflow/tree_walk.hpp"
+#include "ftpflow/du.hpp"
 #include "ftpflow/known_hosts.hpp"
 
 namespace ftpflow {
@@ -287,6 +288,18 @@ void RemoteFsModel::uploadFile(const std::string& localPath,
     t.kind = Task::Kind::UploadFile;
     t.localPath = localPath;
     t.remotePath = remotePath;
+    pushTask(std::move(t));
+}
+
+void RemoteFsModel::computeDirSize(const std::string& remotePath,
+                                   bool isDir) {
+    if (!connected_) return;
+    Task t;
+    t.kind = Task::Kind::Du;
+    t.remotePath = remotePath;
+    t.isDir = isDir;
+    emit opStarted(QString("正在统计「%1」的大小…")
+                       .arg(QString::fromStdString(remotePath)));
     pushTask(std::move(t));
 }
 
@@ -693,6 +706,76 @@ void RemoteFsModel::workerLoop() {
                                 QString::fromStdString(local));
                         else
                             emit editUploaded(QString::fromStdString(remote));
+                    } else if (lost) {
+                        connected_ = false;
+                        emit connectionLost(QString::fromStdString(error));
+                    } else {
+                        emit opFailed(QString::fromStdString(error));
+                    }
+                },
+                Qt::QueuedConnection);
+            if (lost) { sftp.reset(); ftp.reset(); }
+            continue;
+        }
+
+        if (t.kind == Task::Kind::Du) {
+            // Sum the tree under t.remotePath (or a single file) without
+            // transferring data. Streams through the live session on the
+            // worker thread; progress is throttled like the delete path.
+            std::string error;
+            QString summary;
+            ftpflow::DuResult dr;
+            qint64 lastProgressMs = 0;
+            auto reportProgress = [this, &lastProgressMs](std::uint64_t files,
+                                                          std::uint64_t bytes) {
+                const qint64 now = QDateTime::currentMSecsSinceEpoch();
+                if (now - lastProgressMs < 120) return;
+                lastProgressMs = now;
+                const QString msg = QString("已扫描 %1 个文件，累计 %2")
+                                        .arg(static_cast<qulonglong>(files))
+                                        .arg(humanSize(bytes));
+                QMetaObject::invokeMethod(
+                    this, [this, msg] { emit opProgress(msg); },
+                    Qt::QueuedConnection);
+            };
+            if (!t.isDir) {
+                // Single file: one stat round-trip, no walk.
+                std::uint64_t n = 0;
+                if (sftp) {
+                    const SftpResult r = sftp->size(t.remotePath, &n);
+                    if (!r.ok()) error = "读取大小失败: " + r.message;
+                } else if (ftp) {
+                    const FtpResult r = ftp->size(t.remotePath, &n);
+                    if (!r.ok()) error = "读取大小失败: " + r.message;
+                } else {
+                    error = "会话未连接";
+                }
+                if (error.empty()) {
+                    dr.bytes = n;
+                    dr.files = 1;
+                }
+            } else if (sftp) {
+                dr = duRemote(*sftp, t.remotePath, reportProgress);
+            } else if (ftp) {
+                dr = duRemote(*ftp, t.remotePath, reportProgress);
+            } else {
+                error = "会话未连接";
+            }
+            if (error.empty() && !dr.error.empty()) error = "统计失败: " + dr.error;
+            if (error.empty() && dr.canceled) error = "统计已取消";
+            if (error.empty())
+                summary = QString("共 %1 个文件，%2 个文件夹，占用 %3")
+                              .arg(static_cast<qulonglong>(dr.files))
+                              .arg(static_cast<qulonglong>(dr.dirs))
+                              .arg(humanSize(dr.bytes));
+            const bool lost = !error.empty() &&
+                ((sftp && sftp->connectionLost()) ||
+                 (ftp && ftp->connectionLost()));
+            QMetaObject::invokeMethod(
+                this,
+                [this, error, lost, summary] {
+                    if (error.empty()) {
+                        emit opFinished(summary);
                     } else if (lost) {
                         connected_ = false;
                         emit connectionLost(QString::fromStdString(error));

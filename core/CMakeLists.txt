@@ -31,6 +31,7 @@ target_sources(ftpflow_core PRIVATE
     src/ftz1.cpp
     src/dir_archive.cpp
     src/dir_cache.cpp
+    src/du.cpp
     src/fs_watcher.cpp
     src/backend_stubs.cpp
 )

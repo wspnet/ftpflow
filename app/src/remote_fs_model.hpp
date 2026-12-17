@@ -110,6 +110,12 @@ public:
     void uploadFile(const std::string& localPath,
                     const std::string& remotePath);
 
+    // Sum every file under `remotePath` (metadata-only, streamed) and emit
+    // opFinished() with a human-readable total. `isDir` tells the worker
+    // whether to walk a tree or just stat a single file. Progress streams
+    // through opProgress() (throttled by the worker).
+    void computeDirSize(const std::string& remotePath, bool isDir);
+
     int rowCount(const QModelIndex& parent = {}) const override;
     int columnCount(const QModelIndex& parent = {}) const override;
     QVariant data(const QModelIndex& idx, int role) const override;
@@ -168,7 +174,7 @@ private:
     struct Task {
         enum class Kind : std::uint8_t {
             Connect, Disconnect, List, MakeDir, Remove, Rename, Move,
-            DownloadFile, UploadFile, Shutdown,
+            DownloadFile, UploadFile, Du, Shutdown,
         };
         Kind kind = Kind::List;
         ConnInfo conn;                 // Connect
@@ -179,8 +185,9 @@ private:
         std::vector<OpTarget> targets; // Remove / Rename / Move source
         std::uint64_t generation = 0;  // List staleness tag
         bool probe = false;            // List: only commit on success (symlink)
-        std::string remotePath;        // DownloadFile / UploadFile remote side
+        std::string remotePath;        // DownloadFile / UploadFile / Du remote side
         std::string localPath;         // DownloadFile / UploadFile local side
+        bool isDir = false;            // Du: walk a tree vs stat one file
     };
 
     void workerLoop();

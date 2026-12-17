@@ -1783,6 +1783,7 @@ void MainWindow::onRemoteContextMenu(RemoteTab& tab, const QPoint& pos) {
     QAction* mkdirAction = menu.addAction("新建文件夹...");
     QAction* renameAction = menu.addAction("重命名");
     QAction* removeAction = menu.addAction("删除...");
+    QAction* duAction = menu.addAction("统计大小");
     menu.addSeparator();
     QAction* copyPathAction = menu.addAction("复制路径");
     QAction* copyNameAction = menu.addAction("复制文件名");
@@ -1795,6 +1796,7 @@ void MainWindow::onRemoteContextMenu(RemoteTab& tab, const QPoint& pos) {
         downloadAction->setEnabled(false);
         renameAction->setEnabled(false);
         removeAction->setEnabled(false);
+        duAction->setEnabled(false);
         copyPathAction->setEnabled(false);
         copyNameAction->setEnabled(false);
     }
@@ -1852,6 +1854,13 @@ void MainWindow::onRemoteContextMenu(RemoteTab& tab, const QPoint& pos) {
             QApplication::clipboard()->setText(
                 QString::fromStdString(tab.model->pathAt(idx)));
         }
+    } else if (chosen == duAction) {
+        // Sum the selected entry's size (a file stats in one round-trip; a
+        // directory streams the whole tree). The result arrives through the
+        // model's opFinished signal.
+        const std::string p = tab.model->pathAt(idx);
+        const bool isDir = tab.model->isDir(idx);
+        tab.model->computeDirSize(p, isDir);
     } else if (chosen == copyNameAction) {
         if (idx.isValid()) {
             QApplication::clipboard()->setText(
