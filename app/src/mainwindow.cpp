@@ -92,6 +92,7 @@
 #ifdef Q_OS_WIN
 #include <windows.h>
 #include <windowsx.h>
+#include <wincred.h>
 #include <dwmapi.h>
 // Windows 11 native rounded corners (DWM). The enum/constant may be absent
 // from older SDK headers, so define them locally when needed.
@@ -140,6 +141,67 @@ QString passwordVerifier(const QString& salt, const QString& username,
     for (int i = 0; i < 2048; ++i)
         d = QCryptographicHash::hash(d, QCryptographicHash::Sha256);
     return QString::fromLatin1(d.toHex());
+}
+
+// ---- Login credential persistence (Windows Credential Manager) -----------
+// The account password is stored so an expired token can be silently
+// refreshed (auto re-login) instead of forcing a manual sign-in. It lives in
+// the same protected vault as site passwords (ftpflow/auth/<username>).
+
+constexpr const wchar_t* kAuthCredPrefix = L"ftpflow/auth/";
+
+QString authCredTarget(const QString& username) {
+    return QStringLiteral("ftpflow/auth/") + username.trimmed().toLower();
+}
+
+bool writeAuthPassword(const QString& username, const QString& password) {
+#ifdef Q_OS_WIN
+    const QString target = authCredTarget(username);
+    const QString comment = QStringLiteral("ftpflow account password");
+    const wchar_t* blob = (const wchar_t*)password.utf16();
+    const DWORD blobBytes = (DWORD)password.size() * sizeof(wchar_t);
+    CREDENTIALW c{};
+    c.Type = CRED_TYPE_GENERIC;
+    c.TargetName = (wchar_t*)target.utf16();
+    c.Comment = (wchar_t*)comment.utf16();
+    c.CredentialBlob = (LPBYTE)blob;
+    c.CredentialBlobSize = blobBytes;
+    c.Persist = CRED_PERSIST_LOCAL_MACHINE;
+    return CredWriteW(&c, 0) != 0;
+#else
+    Q_UNUSED(username); Q_UNUSED(password);
+    return false;
+#endif
+}
+
+QString readAuthPassword(const QString& username) {
+#ifdef Q_OS_WIN
+    const QString target = authCredTarget(username);
+    PCREDENTIALW cred = nullptr;
+    if (!CredReadW((const wchar_t*)target.utf16(), CRED_TYPE_GENERIC, 0,
+                   &cred))
+        return {};
+    QString out;
+    if (cred->CredentialBlob && cred->CredentialBlobSize >= sizeof(wchar_t)) {
+        const int chars = cred->CredentialBlobSize / sizeof(wchar_t);
+        out = QString::fromWCharArray(
+            (const wchar_t*)cred->CredentialBlob, chars);
+    }
+    CredFree(cred);
+    return out;
+#else
+    Q_UNUSED(username);
+    return {};
+#endif
+}
+
+void eraseAuthPassword(const QString& username) {
+#ifdef Q_OS_WIN
+    const QString target = authCredTarget(username);
+    CredDeleteW((const wchar_t*)target.utf16(), CRED_TYPE_GENERIC, 0);
+#else
+    Q_UNUSED(username);
+#endif
 }
 
 // Delete confirmation for the file panes. "Yes" is both the default action
@@ -285,13 +347,17 @@ public:
         QFont pf = pathLabel_->font();
         pf.setBold(true);
         pathLabel_->setFont(pf);
-        pathLabel_->setWordWrap(true);
+        // Single line with a middle ellipsis for over-long names/paths; the
+        // full text is always available via the tooltip (see relabelPath).
+        pathLabel_->setWordWrap(false);
+        pathLabel_->setTextInteractionFlags(Qt::TextSelectableByMouse);
         metaLabel_ = new QLabel(this);
         QFont mf = metaLabel_->font();
         mf.setPointSizeF(mf.pointSizeF() * 0.9);
         metaLabel_->setFont(mf);
         metaLabel_->setStyleSheet("color: #9d9d9d;");
         metaLabel_->setWordWrap(true);
+        metaLabel_->setTextInteractionFlags(Qt::TextSelectableByMouse);
         bar_ = new QProgressBar(this);
         bar_->setRange(0, 1000);
         bar_->setValue(0);
@@ -302,8 +368,15 @@ public:
         lay->addWidget(bar_);
     }
 
-    void setPath(const QString& text) { pathLabel_->setText(text); }
-    void setMeta(const QString& text) { metaLabel_->setText(text); }
+    void setPath(const QString& text) {
+        pathFull_ = text;
+        pathLabel_->setToolTip(text);
+        relabelPath();
+    }
+    void setMeta(const QString& text) {
+        metaLabel_->setText(text);
+        metaLabel_->setToolTip(text);
+    }
     void setShowProgress(bool show) {
         bar_->setVisible(show);
         if (!show) {
@@ -316,10 +389,31 @@ public:
     }
     QProgressBar* bar() { return bar_; }
 
+protected:
+    void resizeEvent(QResizeEvent*) override { relabelPath(); }
+
 private:
+    // Re-apply the path label with a middle ellipsis fitted to the current
+    // width, so a very long filename/path reads as "head…tail" instead of
+    // being silently clipped at the right edge.
+    void relabelPath() {
+        if (pathFull_.isEmpty() || !pathLabel_) return;
+        const int w = qMax(0, pathLabel_->width());
+        const QFontMetrics fm = pathLabel_->fontMetrics();
+        if (w <= 0) {
+            pathLabel_->setText(pathFull_);
+            return;
+        }
+        // Leave room for a couple lines of wrapping on normal paths; only the
+        // unbreakable tail gets elided when it genuinely overflows one line.
+        pathLabel_->setText(
+            fm.elidedText(pathFull_, Qt::ElideMiddle, w));
+    }
+
     QLabel* pathLabel_ = nullptr;
     QLabel* metaLabel_ = nullptr;
     QProgressBar* bar_ = nullptr;
+    QString pathFull_;
 };
 
 }  // namespace
@@ -3861,6 +3955,8 @@ void MainWindow::applyLoginResult(const AuthResult& r, const QString& baseUrl,
     settings.setValue("member/passSalt", salt);
     settings.setValue("member/passHash",
                       passwordVerifier(salt, memberUsername_, password));
+    // Persist the password so an expired token can auto re-login silently.
+    writeAuthPassword(memberUsername_, password);
 
     refreshAccountButton();
     const QString migrated = pendingGuestSitesJson_.isEmpty()
@@ -3900,6 +3996,9 @@ void MainWindow::onLogout() {
     siteSyncTimer_->stop();
     pendingGuestSitesJson_.clear();
     pendingFetchScope_.clear();
+    // Drop the stored password so a later silent re-login can't happen for an
+    // account the user explicitly signed out of.
+    if (!memberUsername_.isEmpty()) eraseAuthPassword(memberUsername_);
     clearMemberSession();
     sessionLocked_ = false;
     memberScope_.clear();
@@ -4026,7 +4125,32 @@ void MainWindow::onStartupUnlock() {
 }
 
 void MainWindow::onUnlockReloginFinished(const AuthResult& r) {
-    if (!r.success || r.token.isEmpty() || sessionLocked_) return;
+    if (sessionLocked_) return;
+
+    // A silent auto re-login (token refresh after expiry) is in flight: on
+    // success continue straight into a site sync, otherwise fall back to a
+    // manual sign-in prompt.
+    if (autoReloginPending_) {
+        autoReloginPending_ = false;
+        if (r.success && !r.token.isEmpty()) {
+            memberToken_ = r.token;
+            QSettings().setValue("member/token", r.token);
+            statusBar()->showMessage("登录状态已自动刷新", 4000);
+            startSiteSync();
+        } else {
+            // Password may have changed: drop to guest and prompt manually.
+            statusBar()->showMessage("自动重新登录失败，请手动登录", 6000);
+            clearMemberSession();
+            sessionLocked_ = false;
+            memberScope_.clear();
+            switchSiteScope(QString());
+            refreshAccountButton();
+            onLogin();
+        }
+        return;
+    }
+
+    if (!r.success || r.token.isEmpty()) return;
     memberToken_ = r.token;
     QSettings().setValue("member/token", r.token);
 }
@@ -4042,9 +4166,17 @@ void MainWindow::onVerifyFinished(bool ok, const QString& message) {
         return;
     }
 
-    // Token expired or rejected: clear the saved session and drop to the
-    // guest list so no member data is shown on a dead login, then prompt to
-    // sign back in.
+    // Token expired or rejected. Try a silent re-login with the stored
+    // password first; only when that is impossible (no saved credential) or
+    // fails do we fall back to the manual sign-in prompt.
+    const QString savedPw = readAuthPassword(memberUsername_);
+    if (!savedPw.isEmpty()) {
+        autoReloginPending_ = true;
+        statusBar()->showMessage("登录已过期，正在自动重新登录…", 4000);
+        syncClient_->login(memberBaseUrl_, memberUsername_, savedPw);
+        return;
+    }
+
     statusBar()->showMessage(
         QString("登录已失效：%1").arg(message.isEmpty() ? "请重新登录" : message),
         6000);

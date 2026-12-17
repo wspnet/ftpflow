@@ -8,6 +8,7 @@
 #include <QApplication>
 #include <QClipboard>
 #include <QContextMenuEvent>
+#include <QCursor>
 #include <QFocusEvent>
 #include <QFontDatabase>
 #include <QHBoxLayout>
@@ -22,6 +23,7 @@
 #include <QResizeEvent>
 #include <QShowEvent>
 #include <QHideEvent>
+#include <QTimer>
 #include <QToolButton>
 #include <QVBoxLayout>
 #include <QWheelEvent>
@@ -40,6 +42,11 @@ const QColor kCursorText(0x1e, 0x1e, 0x1e);  // readable on the accent block
 const QColor kSelectBg(0x26, 0x4f, 0x78);    // classic selection blue
 const QColor kFindBg(0x61, 0x32, 0x14);      // search hit (dim orange)
 const QColor kFindBgActive(0xa0, 0x60, 0x30); // current search hit
+
+// Scrollbar geometry: a thin right gutter, only meaningful when there is
+// scrollback. The width is reserved from the text area so columns stay stable.
+constexpr int kScrollbarWidth = 12;
+constexpr int kScrollbarMargin = 2;
 
 // Modern dark palette (VS Code Dark+ / One Dark family): tuned so that all
 // 16 ANSI colors are clearly distinguishable on the #1e1e1e background,
@@ -316,7 +323,11 @@ void TerminalWidget::setEncoding(TermEncoding enc) {
 void TerminalWidget::recomputeGeometry() {
     const int w = width();
     const int h = height();
-    const int cols = std::max(1, w / cellW_);
+    // Reserve the right gutter for the scrollbar so text never slides under
+    // it, and so the column count stays stable whether or not scrollback is
+    // present (avoids a PTY resize whenever the scrollbar appears/vanishes).
+    const int textW = std::max(1, w - (kScrollbarWidth + 2 * kScrollbarMargin));
+    const int cols = std::max(1, textW / cellW_);
     const int rows = std::max(1, h / cellH_);
     if (cols != buffer_.cols() || rows != buffer_.rows()) {
         buffer_.resize(cols, rows);
@@ -344,6 +355,14 @@ void TerminalWidget::showEvent(QShowEvent* e) {
 void TerminalWidget::hideEvent(QHideEvent* e) {
     QWidget::hideEvent(e);
     if (softKeys_) softKeys_->hide();
+}
+
+void TerminalWidget::leaveEvent(QEvent* e) {
+    QWidget::leaveEvent(e);
+    if (scrollbarHovered_) {
+        scrollbarHovered_ = false;
+        update();
+    }
 }
 
 void TerminalWidget::focusInEvent(QFocusEvent* e) {
@@ -395,6 +414,77 @@ void TerminalWidget::scrollToBottom() {
         viewOffset_ = 0;
         update();
     }
+}
+
+// --- scrollbar (self-drawn, draggable) ------------------------------------
+
+// The scrollbar lives in the rightmost gutter of the widget. It is only shown
+// when there is scrollback to navigate (maxViewOffset() > 0); otherwise the
+// terminal's full width is used for text, matching mainstream terminals.
+
+QRect TerminalWidget::scrollbarRect() const {
+    if (maxViewOffset() <= 0) return QRect();
+    return QRect(width() - kScrollbarWidth - kScrollbarMargin, kScrollbarMargin,
+                 kScrollbarWidth, height() - 2 * kScrollbarMargin);
+}
+
+QRect TerminalWidget::scrollbarThumbRect() const {
+    const QRect track = scrollbarRect();
+    if (track.isEmpty()) return QRect();
+    // Total logical extent = history + one screenful; thumb height is the
+    // visible portion of that extent, clamped so it never collapses to a
+    // sliver on huge histories.
+    const int total = maxViewOffset() + rows();
+    const int thumbH = std::max(24, track.height() * rows() / total);
+    const int maxY = track.height() - thumbH;
+    // Mainstream-terminal convention: the thumb sits at the BOTTOM for the
+    // live view (viewOffset_ == 0) and rises toward the top as the view goes
+    // back into history (viewOffset_ grows). So the Y is inverted relative to
+    // viewOffset_.
+    const int y = maxViewOffset() == 0
+                      ? maxY
+                      : maxY - (int)((qint64)viewOffset_ * maxY / maxViewOffset());
+    return QRect(track.x(), track.y() + y, track.width(), thumbH);
+}
+
+bool TerminalWidget::overScrollbar(const QPoint& pt) const {
+    const QRect track = scrollbarRect();
+    if (track.isEmpty()) return false;
+    // A few extra pixels of hit area on the left so the thin gutter is easy
+    // to grab.
+    return pt.x() >= track.x() - 4 && pt.x() <= track.right() &&
+           pt.y() >= track.y() && pt.y() <= track.bottom();
+}
+
+int TerminalWidget::offsetAtY(int y) const {
+    const QRect track = scrollbarRect();
+    const QRect thumb = scrollbarThumbRect();
+    if (track.isEmpty() || maxViewOffset() == 0) return 0;
+    const int maxY = track.height() - thumb.height();
+    if (maxY <= 0) return 0;
+    // Center the thumb on the pointer Y, then clamp into valid range. The
+    // thumb's top edge (cy == 0) maps to the oldest history (maxViewOffset);
+    // its bottom edge maps to the live view (0), matching the inverted thumb.
+    const int cy = std::clamp(y - track.y() - thumb.height() / 2, 0, maxY);
+    return maxViewOffset() - (int)((qint64)cy * maxViewOffset() / maxY);
+}
+
+void TerminalWidget::paintScrollbar(QPainter& p) {
+    const QRect track = scrollbarRect();
+    if (track.isEmpty()) return;
+    const QRect thumb = scrollbarThumbRect();
+
+    // Track (subtle, so it reads as a gutter rather than a bold element).
+    p.setPen(Qt::NoPen);
+    p.setBrush(QColor(0x2a, 0x2a, 0x2a));
+    p.drawRoundedRect(track, 6, 6);
+
+    // Thumb: brighter on hover, accent while dragging.
+    QColor thumbColor(0x4a, 0x4a, 0x4e);
+    if (draggingScrollbar_) thumbColor = QColor(0x2e, 0xa8, 0xc0);   // accent
+    else if (scrollbarHovered_) thumbColor = QColor(0x5a, 0x5a, 0x5e);
+    p.setBrush(thumbColor);
+    p.drawRoundedRect(thumb, 6, 6);
 }
 
 // --- painting --------------------------------------------------------------
@@ -533,6 +623,9 @@ void TerminalWidget::paintEvent(QPaintEvent*) {
                        curSpan * cellW_ - 1, cellH_ - 1);
         }
     }
+
+    // Scrollbar is painted last, on top of the grid, in its own right gutter.
+    paintScrollbar(p);
 }
 
 QColor TerminalWidget::resolveColor(const TermColor& c, bool fg, bool bold) const {
@@ -723,6 +816,24 @@ void TerminalWidget::wheelEvent(QWheelEvent* e) {
 
 void TerminalWidget::mousePressEvent(QMouseEvent* e) {
     if (!hasFocus()) setFocus();
+
+    // Scrollbar drag takes priority over text selection when the press lands
+    // in the right gutter (or on the thumb). Clicking the track jumps the
+    // thumb to that spot (scroll-to-position); dragging the thumb follows the
+    // pointer.
+    if (e->button() == Qt::LeftButton && overScrollbar(e->pos())) {
+        draggingScrollbar_ = true;
+        dragAnchorY_ = e->pos().y();
+        dragAnchorOffset_ = viewOffset_;
+        // A click on the track (not the thumb) jumps directly to that offset.
+        const QRect thumb = scrollbarThumbRect();
+        if (!thumb.contains(e->pos()))
+            viewOffset_ = std::clamp(offsetAtY(e->pos().y()), 0, maxViewOffset());
+        update();
+        e->accept();
+        return;
+    }
+
     if (e->button() == Qt::LeftButton) {
         // Triple-click (the press right after a double-click) selects the line.
         const unsigned long long ts = (unsigned long long)e->timestamp();
@@ -751,19 +862,107 @@ void TerminalWidget::mousePressEvent(QMouseEvent* e) {
 }
 
 void TerminalWidget::mouseMoveEvent(QMouseEvent* e) {
-    if (selecting_ && (e->buttons() & Qt::LeftButton)) {
-        updateSelection(posAt(e->pos()));
+    // Dragging the scrollbar thumb: track the pointer and update the view.
+    if (draggingScrollbar_) {
+        if (e->buttons() & Qt::LeftButton) {
+            // Thumb follows the pointer relative to the drag start, so a
+            // grab not on the exact thumb center doesn't make it jump.
+            const QRect track = scrollbarRect();
+            const QRect thumb = scrollbarThumbRect();
+            if (!track.isEmpty() && maxViewOffset() > 0) {
+                const int maxY = track.height() - thumb.height();
+                const int dy = e->pos().y() - dragAnchorY_;
+                // Thumb top edge for the anchor offset (inverted: offset 0 ->
+                // bottom, max -> top).
+                const int anchorPx = maxViewOffset() == 0
+                    ? maxY
+                    : maxY - (int)((qint64)dragAnchorOffset_ * maxY / maxViewOffset());
+                const int cy = std::clamp(anchorPx + dy, 0, std::max(0, maxY));
+                viewOffset_ = maxY <= 0
+                    ? 0
+                    : maxViewOffset() - (int)((qint64)cy * maxViewOffset() / maxY);
+                update();
+            }
+            e->accept();
+            return;
+        }
+        draggingScrollbar_ = false;
         update();
         e->accept();
+        return;
+    }
+
+    // Hover feedback for the scrollbar when not dragging.
+    if (overScrollbar(e->pos()) != scrollbarHovered_) {
+        scrollbarHovered_ = !scrollbarHovered_;
+        update();
+    }
+
+    if (selecting_ && (e->buttons() & Qt::LeftButton)) {
+        // Extend the selection to the pointer, allowing it to run past the
+        // viewport (a drag above/below the edge selects into history / past
+        // the last row, and auto-scrolls so the user can keep reaching).
+        updateSelection(posAtUnclamped(e->pos()));
+        update();
+        e->accept();
+
+        // Edge autoscroll: while the pointer is held past the top/bottom
+        // edge, scroll the view in that direction and keep extending.
+        const int y = e->pos().y();
+        int dir = 0;
+        // scrollBy(+n) moves the view back into history (viewOffset_ grows);
+        // a drag above the top edge should therefore scroll up (+1), and one
+        // below the bottom edge should scroll down toward live (-1).
+        if (y < 0) dir = +1;
+        else if (y >= height()) dir = -1;
+        if (dir != 0) {
+            scrollBy(dir);   // clamped internally; no-op at the ends
+            // Keep the endpoint glued to the scrolling content: after
+            // scrolling, re-extend to the same physical edge.
+            updateSelection(posAtUnclamped(e->pos()));
+            update();
+        }
+        if (dir != autoscrollDir_) {
+            autoscrollDir_ = dir;
+            if (dir != 0) {
+                if (!autoscrollTimer_) {
+                    autoscrollTimer_ = new QTimer(this);
+                    autoscrollTimer_->setInterval(35);
+                    connect(autoscrollTimer_, &QTimer::timeout, this, [this] {
+                        if (autoscrollDir_ == 0 || !selecting_) {
+                            autoscrollTimer_->stop();
+                            return;
+                        }
+                        scrollBy(autoscrollDir_);
+                        updateSelection(posAtUnclamped(
+                            mapFromGlobal(QCursor::pos())));
+                        update();
+                    });
+                }
+                autoscrollTimer_->start();
+            } else if (autoscrollTimer_) {
+                autoscrollTimer_->stop();
+            }
+        }
         return;
     }
     QWidget::mouseMoveEvent(e);
 }
 
 void TerminalWidget::mouseReleaseEvent(QMouseEvent* e) {
+    if (e->button() == Qt::LeftButton && draggingScrollbar_) {
+        draggingScrollbar_ = false;
+        scrollbarHovered_ = overScrollbar(e->pos());
+        update();
+        e->accept();
+        return;
+    }
     if (e->button() == Qt::LeftButton && selecting_) {
         updateSelection(posAt(e->pos()));
         selecting_ = false;
+        // Stop any edge autoscroll in progress.
+        if (autoscrollTimer_) autoscrollTimer_->stop();
+        autoscrollDir_ = 0;
         if (!selVisible_) {
             // Click without drag: leave no selection behind (classic behavior).
             selAnchor_ = TermPos{-1, -1};
@@ -840,6 +1039,21 @@ TermPos TerminalWidget::posAt(const QPoint& pt) const {
     if (c < 0) c = 0; else if (c >= buffer_.cols()) c = buffer_.cols() - 1;
     if (r < 0) r = 0; else if (r >= buffer_.rows()) r = buffer_.rows() - 1;
     return TermPos{c, globalRowOf(r)};
+}
+
+TermPos TerminalWidget::posAtUnclamped(const QPoint& pt) const {
+    int c = pt.x() / cellW_;
+    int r = pt.y() / cellH_;
+    // Column stays within the grid; the row may extend past the viewport so a
+    // drag above/below the edge selects into history or past the last screen.
+    if (c < 0) c = 0; else if (c >= buffer_.cols()) c = buffer_.cols() - 1;
+    const int h = historySize();
+    const int g = h - viewOffset_ + r;   // view row -> global row (unclamped)
+    // Clamp to the absolute history/screen extent so the endpoint is always a
+    // real cell (never wraps around on overflow).
+    const int last = h + buffer_.rows() - 1;
+    const int grow = g < 0 ? 0 : (g > last ? last : g);
+    return TermPos{c, grow};
 }
 
 void TerminalWidget::setSelectionAnchor(const TermPos& p) {

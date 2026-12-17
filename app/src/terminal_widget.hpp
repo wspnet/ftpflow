@@ -15,6 +15,8 @@
 #include <QWidget>
 #include <vector>
 
+class QTimer;
+
 #include "terminal_buffer.hpp"
 #include "vt_parser.hpp"
 
@@ -79,6 +81,7 @@ protected:
     void resizeEvent(QResizeEvent* e) override;
     void showEvent(QShowEvent* e) override;
     void hideEvent(QHideEvent* e) override;
+    void leaveEvent(QEvent* e) override;
     void wheelEvent(QWheelEvent* e) override;
     void mousePressEvent(QMouseEvent* e) override;
     void mouseMoveEvent(QMouseEvent* e) override;
@@ -108,8 +111,21 @@ private:
     void scrollBy(int lines);                   // + = back in history
     void scrollToBottom();
 
+    // --- scrollbar (self-drawn, draggable) --------------------------------
+    // Geometry of the vertical scrollbar; empty when there is no scrollback.
+    QRect scrollbarRect() const;
+    QRect scrollbarThumbRect() const;
+    // True when the point is over the scrollbar track/thumb.
+    bool overScrollbar(const QPoint& pt) const;
+    // Map a client Y to a scroll offset (used while dragging the thumb).
+    int offsetAtY(int y) const;
+    void paintScrollbar(QPainter& p);
+
     // --- text selection (global row coordinates) ---------------------------
     TermPos posAt(const QPoint& pt) const;   // pixel -> cell (clamped)
+    // Like posAt, but maps a point that may lie above/below the viewport to
+    // the nearest history/screen row (used to extend a drag past the edge).
+    TermPos posAtUnclamped(const QPoint& pt) const;
     void setSelectionAnchor(const TermPos& p);
     void updateSelection(const TermPos& p);
     void clearSelection();
@@ -144,6 +160,12 @@ private:
     // Scrollback: lines scrolled up from the live view (0 = following).
     int viewOffset_ = 0;
 
+    // Scrollbar interaction state.
+    bool draggingScrollbar_ = false;   // mouse down on the thumb / track
+    int dragAnchorY_ = 0;              // client Y where the drag started
+    int dragAnchorOffset_ = 0;         // viewOffset_ at drag start
+    bool scrollbarHovered_ = false;
+
     // Encoding layer state.
     TermEncoding encoding_ = TermEncoding::Auto;
     QByteArray encCarry_;               // split multi-byte sequence across feeds
@@ -156,6 +178,10 @@ private:
     bool selVisible_ = false;   // highlight only after a real drag / word select
     bool afterDoubleClick_ = false;
     unsigned long long dblClickTs_ = 0;
+
+    // Autoscroll while dragging a selection past the top/bottom edge.
+    QTimer* autoscrollTimer_ = nullptr;
+    int autoscrollDir_ = 0;   // -1 = up (into history), +1 = down, 0 = idle
 
     // Find bar (child overlay).
     QWidget* findBar_ = nullptr;

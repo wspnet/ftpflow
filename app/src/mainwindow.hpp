@@ -338,6 +338,10 @@ private:
     bool requirePasswordOnStartup_ = false;
     bool sessionLocked_ = false;
     bool journalRestored_ = false;
+    // True while a silent token-refresh (auto re-login) is in flight. When
+    // the login reply lands, onUnlockReloginFinished continues the sync
+    // instead of the one-shot "refresh JWT" path used by the unlock dialog.
+    bool autoReloginPending_ = false;
     // True when this window is a second instance (another ftpflow is already
     // running). Suppresses journal recovery so we never adopt the live
     // instance's in-flight transfers.
