@@ -39,7 +39,12 @@ struct DuResult {
     std::uint64_t dirs = 0;       // number of subdirectories entered
     std::uint64_t symlinks = 0;   // symlinks (counted, not followed, size 0)
     bool canceled = false;        // stop was requested before completion
-    std::string error;            // non-empty on a hard failure
+    std::string error;            // non-empty on a hard failure (root unreadable)
+    // Non-empty when the walk succeeded but some NESTED directory could not
+    // be listed (e.g. a transient 425 mid-scan). walkRemoteTree is
+    // best-effort for nested failures, so the totals above are a lower bound
+    // -- surface this as a warning instead of discarding the whole result.
+    std::string warning;
     bool ok() const { return error.empty() && !canceled; }
 };
 

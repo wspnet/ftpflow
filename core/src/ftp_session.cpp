@@ -428,6 +428,30 @@ std::string makeUrl(const FtpOptions& opt, const std::string& path,
     return out;
 }
 
+// A 4xx reply to PASV/EPSV/PORT means the server could not open the data
+// connection. libcurl surfaces it as "server did not report OK, got 4xx" in
+// the error buffer. These are usually TRANSIENT on a fast recursive walk:
+// the server is recycling passive ports, hit its per-IP connection cap, or
+// is still finishing the previous data-channel handshake (FTPS).
+bool isTransientDataConnError(const std::string& msg) {
+    static const char* codes[] = {"got 425", "got 426", "got 421", "got 450"};
+    for (const char* c : codes)
+        if (msg.find(c) != std::string::npos) return true;
+    return false;
+}
+
+// MLSD capability is probed once per *session*, not once per directory. A
+// hard rejection (unknown / unimplemented command) must be remembered:
+// re-probing on every directory of a recursive du/tree scan doubles the
+// number of data connections and is the main trigger for 425 on servers with
+// a small passive port range (e.g. IIS FTP).
+bool isMlsdPermanentReject(const std::string& msg) {
+    static const char* codes[] = {"got 500", "got 501", "got 502", "got 550"};
+    for (const char* c : codes)
+        if (msg.find(c) != std::string::npos) return true;
+    return false;
+}
+
 }  // namespace
 
 // ---- MLSD (RFC 3659) public parsing helpers --------------------------------
@@ -553,6 +577,7 @@ struct FtpSession::Impl {
     std::string listBuf;
     int lastCurlErr = CURLE_OK;   // most recent curl result code
     bool mlsdOk = false;          // server accepted MLSD (probed on first list)
+    bool mlsdUnsupported = false; // server firmly rejected MLSD; stop probing
     // Physical root the server drops us into after login (CURLINFO_FTP_ENTRY_PATH).
     // On IIS user isolation this is the user's virtual root (e.g. /zmailvip163com8),
     // NOT "/". We prefix it to every absolute path we hand to the server so that
@@ -719,28 +744,55 @@ ListingPage FtpSession::list(const std::string& dir) {
 
     // Prefer MLSD (RFC 3659): structured facts (size/type/mtime) instead of
     // scraping LIST text. On a server that rejects MLSD, fall back to LIST.
-    if (listViaMlsd(d, page.entries)) {
+    if (!impl_->mlsdUnsupported && listViaMlsd(d, page.entries)) {
         impl_->mlsdOk = true;
     } else {
-        // Fallback: classic LIST text parse.
-        impl_->lastErr.clear();
-        impl_->listBuf.clear();
-        ::curl_easy_setopt(impl_->easy, CURLOPT_URL,
-                           makeUrl(opt_, d, true).c_str());
-        ::curl_easy_setopt(impl_->easy, CURLOPT_WRITEFUNCTION, appendToString);
-        ::curl_easy_setopt(impl_->easy, CURLOPT_WRITEDATA, &impl_->listBuf);
-        // Default request for a trailing-slash URL is LIST; overriding via
-        // CUSTOMREQUEST breaks curl's internal FTP state machine.
-        ::curl_easy_setopt(impl_->easy, CURLOPT_DIRLISTONLY, 0L);
-        CURLcode rc = ::curl_easy_perform(impl_->easy);
-        if (rc != CURLE_OK) {
+        // A firm "unknown command" rejection is a property of the server,
+        // not of this directory: latch it so the rest of a recursive walk
+        // goes straight to LIST instead of burning a data connection on a
+        // probe that can never succeed.
+        if (!impl_->mlsdUnsupported && isMlsdPermanentReject(impl_->lastErr))
+            impl_->mlsdUnsupported = true;
+
+        // Fallback: classic LIST text parse. 425/426/421/450 are usually
+        // transient (passive port range / per-IP cap / TIME_WAIT recycling
+        // during a fast recursive scan), so retry with a short backoff.
+        constexpr int kMaxAttempts = 3;
+        CURLcode rc = CURLE_OK;
+        std::string msg;
+        for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+            if (attempt)
+                std::this_thread::sleep_for(
+                    std::chrono::milliseconds(200 * attempt));
+            impl_->listBuf.clear();
+            impl_->errBuf[0] = '\0';
+            ::curl_easy_setopt(impl_->easy, CURLOPT_URL,
+                               makeUrl(opt_, d, true).c_str());
+            ::curl_easy_setopt(impl_->easy, CURLOPT_WRITEFUNCTION,
+                               appendToString);
+            ::curl_easy_setopt(impl_->easy, CURLOPT_WRITEDATA,
+                               &impl_->listBuf);
+            // Default request for a trailing-slash URL is LIST; overriding
+            // via CUSTOMREQUEST breaks curl's internal FTP state machine.
+            ::curl_easy_setopt(impl_->easy, CURLOPT_DIRLISTONLY, 0L);
+            rc = ::curl_easy_perform(impl_->easy);
+            if (rc == CURLE_OK) break;
             impl_->lastCurlErr = (int)rc;
             impl_->errBuf[sizeof(impl_->errBuf) - 1] = '\0';
-            impl_->lastErr = *impl_->errBuf ? impl_->errBuf
-                                            : ::curl_easy_strerror(rc);
-            impl_->lastErr = "list: " + impl_->lastErr;
+            msg = *impl_->errBuf ? impl_->errBuf : ::curl_easy_strerror(rc);
+            if (!isTransientDataConnError(msg)) break;  // hard failure
+        }
+        if (rc != CURLE_OK) {
+            if (isTransientDataConnError(msg))
+                msg += " (服务器无法打开数据连接：被动端口范围或并发连接数受限，请稍后重试)";
+            impl_->lastErr = "list: " + msg;
             return page;  // caller sees an empty page; lastErr holds the cause
         }
+        // A successful LIST must clear any diagnostic left by the failed
+        // MLSD probe, otherwise walkFtpDir treats the next empty directory
+        // as a listing failure.
+        impl_->lastErr.clear();
+        impl_->lastCurlErr = CURLE_OK;
         std::size_t pos = 0;
         while (pos < impl_->listBuf.size()) {
             std::size_t nl = impl_->listBuf.find('\n', pos);

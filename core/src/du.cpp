@@ -60,8 +60,12 @@ DuResult duRemote(SftpSession& sftp, const std::string& rootDir,
     const bool ok = walkRemoteTree(sftp, rootDir,
         [&acc](const TreeEntry& e) { return acc.onEntry(e); }, &err);
     const bool canceled = cancel && cancel->load(std::memory_order_relaxed);
-    DuResult r = finish(acc, canceled, err);
+    DuResult r = finish(acc, canceled, std::string());
+    // walkRemoteTree only fails hard when the ROOT cannot be listed. A
+    // nested listing failure is best-effort (recorded in `err` but the walk
+    // continues), so keep the partial totals and downgrade it to a warning.
     if (!ok && !canceled) r.error = err.empty() ? "walk failed" : err;
+    else if (ok && !err.empty()) r.warning = err;
     return r;
 }
 
@@ -74,8 +78,9 @@ DuResult duRemote(FtpSession& ftp, const std::string& rootDir,
     const bool ok = walkRemoteTree(ftp, rootDir,
         [&acc](const TreeEntry& e) { return acc.onEntry(e); }, &err);
     const bool canceled = cancel && cancel->load(std::memory_order_relaxed);
-    DuResult r = finish(acc, canceled, err);
+    DuResult r = finish(acc, canceled, std::string());
     if (!ok && !canceled) r.error = err.empty() ? "walk failed" : err;
+    else if (ok && !err.empty()) r.warning = err;
     return r;
 }
 
