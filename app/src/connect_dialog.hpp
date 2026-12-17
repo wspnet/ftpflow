@@ -9,6 +9,7 @@
 class QComboBox;
 class QAction;
 class QFileDialog;
+class QFormLayout;
 class QLabel;
 class QLineEdit;
 class QPlainTextEdit;
@@ -73,6 +74,8 @@ private:
     QString editingName_;   // name of the site currently loaded ("" = new site)
     bool saveOnly_ = false;  // set by "确定" (save & close, no connect)
     QLabel* errorLabel_ = nullptr;   // inline validation feedback (red)
+    QFormLayout* form_ = nullptr;    // right-side form (for row visibility)
+    QWidget* keyRow_ = nullptr;      // "私钥:" row container (SFTP only)
     QLineEdit* filter_ = nullptr;
     QTreeWidget* tree_ = nullptr;
     QPushButton* deleteSiteBtn_ = nullptr;

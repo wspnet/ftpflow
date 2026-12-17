@@ -183,7 +183,10 @@ void ConnectDialog::buildUi() {
     setAttribute(Qt::WA_TranslucentBackground, false);
     setWindowTitle("连接远端");
     setMinimumWidth(780);
-    setMinimumHeight(600);
+    // Keep enough vertical room for the (multi-line) remark field plus all
+    // the advanced rows, so the form is never clipped when the dialog is at
+    // its minimum size.
+    setMinimumHeight(660);
 
     // ---- left column: searchable site tree (XTerminal-style grouping) ----
     auto* left = new QWidget(this);
@@ -225,6 +228,7 @@ void ConnectDialog::buildUi() {
     // ---- right column: manual connection form ----------------------------
     auto* right = new QWidget(this);
     auto* form = new QFormLayout(right);
+    form_ = form;
     form->setContentsMargins(16, 0, 8, 0);
     form->setHorizontalSpacing(12);
     form->setVerticalSpacing(8);
@@ -294,13 +298,13 @@ void ConnectDialog::buildUi() {
     keyPath_ = new QLineEdit(right);
     keyPath_->setPlaceholderText("PEM/OpenSSH 私钥路径（可选，SFTP）");
     browseKeyBtn_ = new QPushButton("浏览...", right);
-    auto* keyRow = new QWidget(right);
-    auto* keyLay = new QHBoxLayout(keyRow);
+    keyRow_ = new QWidget(right);
+    auto* keyLay = new QHBoxLayout(keyRow_);
     keyLay->setContentsMargins(0, 0, 0, 0);
     keyLay->setSpacing(6);
     keyLay->addWidget(keyPath_, 1);
     keyLay->addWidget(browseKeyBtn_);
-    form->addRow("私钥:", keyRow);
+    form->addRow("私钥:", keyRow_);
 
     // Private-key passphrase (for encrypted OpenSSH / PEM keys). Stored in
     // the OS Credential Manager like the password, never in the site JSON.
@@ -351,7 +355,9 @@ void ConnectDialog::buildUi() {
 
     note_ = new QPlainTextEdit(right);
     note_->setPlaceholderText("备注（可选，多行）\n粘贴含网址/IP/账号/密码的文本后点「智能填充」可自动识别");
-    note_->setFixedHeight(56);
+    // ~6 lines: enough to comfortably paste a multi-line connection snippet
+    // for 智能填充 without turning the form into a scrolling monster.
+    note_->setFixedHeight(112);
     smartFillBtn_ = new QPushButton("智能填充", right);
     smartFillBtn_->setToolTip("识别备注框里的网址、IP、FTP 账号、密码并自动填入对应字段");
     auto* noteRow = new QHBoxLayout;
@@ -579,6 +585,17 @@ void ConnectDialog::onProtocolChanged(int index) {
     browseKeyBtn_->setEnabled(sftp);
     pushCmd_->setEnabled(sftp);
     sftpCmd_->setEnabled(sftp);
+    // Hide the rows that do not apply to the selected protocol. Disabling
+    // them alone left four dead input rows (plus their labels) taking up
+    // vertical space; QFormLayout::setRowVisible hides label AND field.
+    // Values are kept (not cleared), so switching back restores what the
+    // user typed.
+    if (form_ && keyRow_) {
+        form_->setRowVisible(keyRow_, sftp);
+        form_->setRowVisible(keyPassphrase_, sftp);
+        form_->setRowVisible(pushCmd_, sftp);
+        form_->setRowVisible(sftpCmd_, sftp);
+    }
     if (sftp && startDir_->text().isEmpty()) startDir_->setText(".");
     if (!sftp && startDir_->text() == ".") startDir_->setText("/");
 
