@@ -304,12 +304,19 @@ QHeaderView::section {
     background-color: transparent;
     color: @muted@;
     border: none;
-    border-bottom: 1px solid @border@;
+    border-bottom: 1px solid @borderStrong@;
+    /* Visible column dividers: a 2px line makes the resize handle obvious. */
+    border-right: 2px solid @borderStrong@;
     padding: 9px 10px;
     font-size: 9.5pt;
     font-weight: 600;
 }
-QHeaderView::section:hover { background-color: @hover@; color: @text@; }
+QHeaderView::section:last { border-right: none; }
+QHeaderView::section:hover {
+    background-color: @hover@;
+    color: @text@;
+    border-right: 2px solid @blue@;
+}
 
 /* ---- Inputs ------------------------------------------------------------ */
 QLineEdit, QComboBox, QSpinBox, QTextEdit, QPlainTextEdit {
