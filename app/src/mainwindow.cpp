@@ -1346,48 +1346,8 @@ void MainWindow::buildUi() {
     topLay->setSpacing(6);
     shellLay->insertWidget(1, topToolbar);
 
-    // The concept's leading icon group: + / 历史 / 列表 / 布局. Every button
-    // is wired to a real action; nothing here is decoration.
-    auto* newTabToolBtn = makeIconToolButton(topToolbar, UiIcon::Plus,
-                                             "新建会话标签");
-    connect(newTabToolBtn, &QToolButton::clicked, this,
-            &MainWindow::onNewRemoteTab);
-    topLay->addWidget(newTabToolBtn);
-
-    auto* historyBtn = makeIconToolButton(topToolbar, UiIcon::History,
-                                          "站点与连接历史（打开连接对话框）");
-    connect(historyBtn, &QToolButton::clicked, this, [this] {
-        if (RemoteTab* t = currentTab()) {
-            if (t->connectBtn && t->connectBtn->isEnabled())
-                t->connectBtn->click();
-        }
-    });
-    topLay->addWidget(historyBtn);
-
-    auto* listBtn = makeIconToolButton(topToolbar, UiIcon::List,
-                                       "显示/隐藏传输队列 (Ctrl+J)");
-    connect(listBtn, &QToolButton::clicked, this,
-            &MainWindow::toggleTransferDock);
-    topLay->addWidget(listBtn);
-
-    auto* layoutBtn = makeIconToolButton(topToolbar, UiIcon::Layout,
-                                         "切换双栏排列方向（左右 / 上下）");
-    connect(layoutBtn, &QToolButton::clicked, this, [splitter] {
-        splitter->setOrientation(splitter->orientation() == Qt::Horizontal
-                                     ? Qt::Vertical : Qt::Horizontal);
-    });
-    topLay->addWidget(layoutBtn);
-
-    auto* toolbarSep = new QFrame(topToolbar);
-    toolbarSep->setObjectName("vline");
-    toolbarSep->setFrameShape(QFrame::VLine);
-    toolbarSep->setFixedHeight(18);
-    topLay->addSpacing(6);
-    topLay->addWidget(toolbarSep);
-    topLay->addSpacing(6);
-
-    // Membership / account entry pinned to the bottom-left corner
-    // (WorkBuddy-style): an avatar + label button that pops a menu.
+    // The account / queue group leads the bar; the icon group comes after it.
+    // Membership entry (WorkBuddy-style): avatar + label that pops a menu.
     accountBtn_ = new QToolButton(this);
     accountBtn_->setObjectName("accountBtn");
     accountBtn_->setStyleSheet(QString("color: %1;").arg(kText));
@@ -1420,6 +1380,47 @@ void MainWindow::buildUi() {
     toolbarHint->setStyleSheet(QString("color: %1;").arg(kMuted));
     { QPalette pp = toolbarHint->palette(); pp.setColor(QPalette::WindowText, QColor(kMuted)); pp.setColor(QPalette::ButtonText, QColor(kMuted)); toolbarHint->setPalette(pp); }
     topLay->addWidget(toolbarHint);
+
+    auto* toolbarSep = new QFrame(topToolbar);
+    toolbarSep->setObjectName("vline");
+    toolbarSep->setFrameShape(QFrame::VLine);
+    toolbarSep->setFixedHeight(18);
+    topLay->addSpacing(6);
+    topLay->addWidget(toolbarSep);
+    topLay->addSpacing(6);
+
+    // The concept's icon group: + / 历史 / 列表 / 布局. Every button is
+    // wired to a real action; nothing here is decoration.
+    auto* newTabToolBtn = makeIconToolButton(topToolbar, UiIcon::Plus,
+                                             "新建会话标签");
+    connect(newTabToolBtn, &QToolButton::clicked, this,
+            &MainWindow::onNewRemoteTab);
+    topLay->addWidget(newTabToolBtn);
+
+    auto* historyBtn = makeIconToolButton(topToolbar, UiIcon::History,
+                                          "站点与连接历史（打开连接对话框）");
+    connect(historyBtn, &QToolButton::clicked, this, [this] {
+        if (RemoteTab* t = currentTab()) {
+            if (t->connectBtn && t->connectBtn->isEnabled())
+                t->connectBtn->click();
+        }
+    });
+    topLay->addWidget(historyBtn);
+
+    auto* listBtn = makeIconToolButton(topToolbar, UiIcon::List,
+                                       "显示/隐藏传输队列 (Ctrl+J)");
+    connect(listBtn, &QToolButton::clicked, this,
+            &MainWindow::toggleTransferDock);
+    topLay->addWidget(listBtn);
+
+    auto* layoutBtn = makeIconToolButton(topToolbar, UiIcon::Layout,
+                                         "切换双栏排列方向（左右 / 上下）");
+    connect(layoutBtn, &QToolButton::clicked, this, [splitter] {
+        splitter->setOrientation(splitter->orientation() == Qt::Horizontal
+                                     ? Qt::Vertical : Qt::Horizontal);
+    });
+    topLay->addWidget(layoutBtn);
+
     topLay->addStretch(1);
     // The concept's blue "连接站点" action. Reusing the current tab's
     // connect button keeps all connection logic in one place.
