@@ -304,14 +304,14 @@ QHeaderView::section {
     background-color: transparent;
     color: @muted@;
     border: none;
-    border-bottom: 1px solid @borderStrong@;
-    /* Visible column dividers: a 2px line makes the resize handle obvious. */
-    border-right: 2px solid @borderStrong@;
+    /* Only the head/content hairline remains: no permanent column rules. */
+    border-bottom: 1px solid @border@;
     padding: 9px 10px;
     font-size: 9.5pt;
     font-weight: 600;
 }
-QHeaderView::section:last { border-right: none; }
+/* The resize edge appears only on the column under the pointer, so the
+   header stays clean while the draggable boundary is still unmistakable. */
 QHeaderView::section:hover {
     background-color: @hover@;
     color: @text@;
