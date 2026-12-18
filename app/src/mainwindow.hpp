@@ -34,6 +34,7 @@ class QPushButton;
 class QSpinBox;
 class QComboBox;
 class QSplitter;
+class QStackedWidget;
 class QTabWidget;
 class QTimer;
 class QIcon;
@@ -166,6 +167,7 @@ private:
         QPushButton* termBtn = nullptr;   // toggle the interactive terminal
         // Interactive terminal (vertical split below the file list).
         QSplitter* termSplitter = nullptr;
+        QStackedWidget* contentStack = nullptr;  // file list / empty state
         TerminalWidget* terminal = nullptr;
         RemoteShell* shell = nullptr;
         bool termVisible = false;

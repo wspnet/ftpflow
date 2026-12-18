@@ -23,11 +23,11 @@ namespace ftpflow {
 
 // ---- Surfaces (light, low-chroma, card-based) ------------------------------
 inline const char* kBg = "#ffffff";          // window / page
-inline const char* kPanel = "#edf3fa";       // cards, title bar, docks
+inline const char* kPanel = "#f1f5fa";       // cards, title bar, docks
 inline const char* kSurface = "#ffffff";     // raised controls, buttons
 inline const char* kSurfaceHi = "#e8f1f9";   // hover / active raised
 inline const char* kField = "#ffffff";       // inputs, table background
-inline const char* kBorder = "#dde5ee";      // hairline borders
+inline const char* kBorder = "#e0e7f0";      // hairline borders
 inline const char* kBorderStrong = "#c4d0dd"; // emphasized dividers
 
 // ---- Text / semantics -----------------------------------------------------
@@ -178,6 +178,24 @@ QPushButton#iconBtn:disabled, QToolButton#iconBtn:disabled {
     border: 1px solid transparent;
 }
 
+/* The toolbar's leading icon group: small raised squares, concept-style. */
+QToolButton#toolBtn {
+    background-color: @bg@;
+    border: 1px solid @border@;
+    border-radius: 8px;
+    min-width: 30px;
+    max-width: 30px;
+    min-height: 30px;
+    max-height: 30px;
+    padding: 0;
+}
+QToolButton#toolBtn:hover {
+    background-color: @hover@;
+    border: 1px solid #c5dcff;
+}
+QToolButton#toolBtn:pressed { background-color: @borderStrong@; }
+QToolButton#toolBtn:focus { border: 1px solid @blue@; }
+
 /* Blue outlined accent action (the concept's "连接站点" button). */
 QPushButton#primaryBtn {
     background-color: #eff6ff;
@@ -245,6 +263,13 @@ QToolButton#crumbBtn {
     font-size: 9.5pt;
 }
 QToolButton#crumbBtn:hover { background-color: @hover@; color: @blue@; }
+QToolButton#crumbBtn[accent="true"] { color: @accent@; font-weight: 600; }
+QLabel#crumbSep {
+    background: transparent;
+    color: @muted@;
+    font-size: 11pt;
+    padding: 0 2px;
+}
 QFrame#vline {
     background-color: @borderStrong@;
     border: none;
@@ -277,7 +302,7 @@ QTableView::item:selected, QTreeView::item:selected, QListWidget::item:selected 
 }
 QHeaderView::section {
     background-color: transparent;
-    color: @text@;
+    color: @muted@;
     border: none;
     border-bottom: 1px solid @border@;
     padding: 9px 10px;
@@ -481,10 +506,33 @@ QLabel#queueStat {
     font-size: 9.5pt;
     font-weight: 600;
 }
+QLabel#queueChip {
+    background-color: @bg@;
+    border: 1px solid @border@;
+    border-radius: 6px;
+    color: @text@;
+    font-size: 9.5pt;
+    font-weight: 600;
+    padding: 4px 12px;
+}
 QLabel#queueRate {
     background: transparent;
     color: @muted@;
     font-size: 9pt;
+}
+
+/* ---- Empty state (remote pane before a session exists) ------------------ */
+QLabel#emptyIcon { background: transparent; padding: 4px; }
+QLabel#emptyTitle {
+    background: transparent;
+    color: @text@;
+    font-size: 13pt;
+    font-weight: 600;
+}
+QLabel#emptyHint {
+    background: transparent;
+    color: @muted@;
+    font-size: 9.5pt;
 }
 
 /* ---- Status bar -------------------------------------------------------- */

@@ -19,6 +19,7 @@ namespace ftpflow {
 enum class UiIcon {
     Up, Refresh, Connect, Disconnect, Terminal, Command, Browse, Queue,
     Account, ChevronRight, Plus, Settings, Stop, Upload, Download, Search,
+    History, List, Layout,
 };
 
 inline QIcon uiIcon(UiIcon kind, const QColor& color) {
@@ -101,6 +102,23 @@ inline QIcon uiIcon(UiIcon kind, const QColor& color) {
             case UiIcon::Search:
                 p.drawEllipse(QPointF(14, 14), 6, 6);
                 p.drawLine(19, 19, 25, 25);
+                break;
+            case UiIcon::History:   // clock with hands
+                p.drawEllipse(QPointF(16, 16), 8, 8);
+                p.drawPolyline(QPolygonF{{16, 10}, {16, 16}, {20, 19}});
+                break;
+            case UiIcon::List:      // bulleted list
+                p.drawRoundedRect(QRectF(7, 9, 4, 4), 1, 1);
+                p.drawRoundedRect(QRectF(7, 14, 4, 4), 1, 1);
+                p.drawRoundedRect(QRectF(7, 19, 4, 4), 1, 1);
+                p.drawLine(14, 11, 25, 11);
+                p.drawLine(14, 16, 25, 16);
+                p.drawLine(14, 21, 25, 21);
+                break;
+            case UiIcon::Layout:    // sidebar + two stacked panels
+                p.drawRoundedRect(QRectF(7, 8, 8, 16), 2, 2);
+                p.drawRoundedRect(QRectF(18, 8, 7, 7), 2, 2);
+                p.drawRoundedRect(QRectF(18, 18, 7, 7), 2, 2);
                 break;
         }
     };

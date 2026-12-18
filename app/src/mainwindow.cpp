@@ -53,6 +53,7 @@
 #include <QTabBar>
 #include <QSortFilterProxyModel>
 #include <QSpinBox>
+#include <QStackedWidget>
 #include <QSettings>
 #include <QShortcut>
 #include <QSplitter>
@@ -70,6 +71,7 @@
 #include <QVBoxLayout>
 #include <QWidget>
 
+#include "card_widget.hpp"
 #include "command_dialog.hpp"
 #include "auth_dialog.hpp"
 #include "auth_client.hpp"
@@ -173,6 +175,55 @@ void makeHeaderResizable(QTableView* view) {
     view->setColumnWidth(2, 160);   // 文件类型
     view->setColumnWidth(3, 150);   // 修改时间
     new ResizableHeaderHelper(view);   // owned by the view
+}
+
+// ---- Card / toolbar factories (the approved light concept) ----------------
+// QSS does not paint `background` or `border-radius` on a plain QWidget, so
+// every card is a RoundedCard that draws its own rounded surface.
+RoundedCard* makeCard(QWidget* parent, const char* name, int radius = 12) {
+    auto* card = new RoundedCard(parent, radius);
+    card->setObjectName(QString::fromLatin1(name));
+    card->setCardFill(QColor(kPanel));
+    card->setCardBorder(QColor(kBorder));
+    return card;
+}
+
+QToolButton* makeIconToolButton(QWidget* parent, UiIcon glyph,
+                                const QString& tip) {
+    auto* b = new QToolButton(parent);
+    b->setObjectName("toolBtn");
+    b->setIcon(uiIcon(glyph, QColor(kText)));
+    b->setIconSize(QSize(16, 16));
+    b->setToolTip(tip);
+    b->setCursor(Qt::PointingHandCursor);
+    b->setFocusPolicy(Qt::NoFocus);
+    return b;
+}
+
+// A breadcrumb segment: a flat, rounded chip with a readable palette color
+// (QSS `color` alone is unreliable on QToolButton / QLabel under Fusion).
+QToolButton* makeCrumbButton(QWidget* parent, const QString& text,
+                             const QColor& color) {
+    auto* b = new QToolButton(parent);
+    b->setObjectName("crumbBtn");
+    b->setText(text);
+    b->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    b->setCursor(Qt::PointingHandCursor);
+    b->setFocusPolicy(Qt::NoFocus);
+    QPalette pp = b->palette();
+    pp.setColor(QPalette::ButtonText, color);
+    pp.setColor(QPalette::WindowText, color);
+    b->setPalette(pp);
+    return b;
+}
+
+QLabel* makeCrumbSeparator(QWidget* parent) {
+    auto* l = new QLabel(QStringLiteral("›"), parent);
+    l->setObjectName("crumbSep");
+    QPalette pp = l->palette();
+    pp.setColor(QPalette::WindowText, QColor(kMuted));
+    l->setPalette(pp);
+    return l;
 }
 
 // ---- Identity / session helpers ------------------------------------------
@@ -903,28 +954,29 @@ bool MainWindow::nativeEvent(const QByteArray& eventType, void* message,
 
 void MainWindow::buildUi() {
     // --- local pane (left) --------------------------------------------------
-    auto* leftPane = new QWidget(this);
-    leftPane->setObjectName("paneCard");
-    leftPane->setAttribute(Qt::WA_StyledBackground, true);
-    leftPane->setStyleSheet(QString("QWidget#paneCard { background-color: %1; border: 1px solid %2; border-radius: 12px; }").arg(kPanel, kBorder));
-    { QPalette pp = leftPane->palette(); pp.setColor(QPalette::Window, QColor(kPanel)); leftPane->setPalette(pp); leftPane->setAutoFillBackground(true); }
+    auto* leftPane = makeCard(this, "paneCard");
     auto* leftLay = new QVBoxLayout(leftPane);
-    leftLay->setContentsMargins(8, 8, 8, 8);
-    leftLay->setSpacing(6);
+    leftLay->setContentsMargins(10, 10, 10, 10);
+    leftLay->setSpacing(8);
     auto* leftTitle = new QLabel("本地", leftPane);
     leftTitle->setObjectName("paneTitle");
     leftTitle->setVisible(false);   // breadcrumb in the address bar carries context
 
     // Local path bar lives inside the local pane (not a global top bar):
     // path input + browse + up, matching the remote pane's own address bar.
-    auto* localBar = new QWidget(leftPane);
-    localBar->setObjectName("addressBar");
-    localBar->setAttribute(Qt::WA_StyledBackground, true);
-    localBar->setStyleSheet(QString("QWidget#addressBar { background-color: %1; border: 1px solid %2; border-radius: 10px; }").arg(kPanel, kBorder));
-    { QPalette pp = localBar->palette(); pp.setColor(QPalette::Window, QColor(kPanel)); localBar->setPalette(pp); localBar->setAutoFillBackground(true); }
+    auto* localBar = makeCard(leftPane, "addressBar", 10);
     auto* localBarLay = new QHBoxLayout(localBar);
-    localBarLay->setContentsMargins(4, 3, 4, 3);
+    localBarLay->setContentsMargins(8, 3, 4, 3);
     localBarLay->setSpacing(2);
+    // Breadcrumb root chip + separator; the editable path field is the
+    // remaining segment, so typing a path still works exactly as before.
+    auto* localCrumb = makeCrumbButton(localBar, "此电脑", QColor(kText));
+    localCrumb->setToolTip("回到本地主目录");
+    connect(localCrumb, &QToolButton::clicked, this, [this] {
+        showRoot(QDir::homePath().toStdString());
+    });
+    localBarLay->addWidget(localCrumb);
+    localBarLay->addWidget(makeCrumbSeparator(localBar));
     pathEdit_ = new QLineEdit(localBar);
     pathEdit_->setObjectName("pathEdit");
     pathEdit_->setPlaceholderText("本地目录（输入路径回车，或点浏览）");
@@ -1005,14 +1057,10 @@ void MainWindow::buildUi() {
             });
 
     // --- remote pane (right): tabbed, one session per tab ------------------
-    auto* rightPane = new QWidget(this);
-    rightPane->setObjectName("paneCard");
-    rightPane->setAttribute(Qt::WA_StyledBackground, true);
-    rightPane->setStyleSheet(QString("QWidget#paneCard { background-color: %1; border: 1px solid %2; border-radius: 12px; }").arg(kPanel, kBorder));
-    { QPalette pp = rightPane->palette(); pp.setColor(QPalette::Window, QColor(kPanel)); rightPane->setPalette(pp); rightPane->setAutoFillBackground(true); }
+    auto* rightPane = makeCard(this, "paneCard");
     auto* rightLay = new QVBoxLayout(rightPane);
-    rightLay->setContentsMargins(8, 8, 8, 8);
-    rightLay->setSpacing(6);
+    rightLay->setContentsMargins(10, 10, 10, 10);
+    rightLay->setSpacing(8);
     auto* rightTitle = new QLabel("远端", rightPane);
     rightTitle->setObjectName("paneTitle");
     rightTitle->setVisible(false);
@@ -1297,6 +1345,46 @@ void MainWindow::buildUi() {
     topLay->setSpacing(6);
     shellLay->insertWidget(1, topToolbar);
 
+    // The concept's leading icon group: + / 历史 / 列表 / 布局. Every button
+    // is wired to a real action; nothing here is decoration.
+    auto* newTabToolBtn = makeIconToolButton(topToolbar, UiIcon::Plus,
+                                             "新建会话标签");
+    connect(newTabToolBtn, &QToolButton::clicked, this,
+            &MainWindow::onNewRemoteTab);
+    topLay->addWidget(newTabToolBtn);
+
+    auto* historyBtn = makeIconToolButton(topToolbar, UiIcon::History,
+                                          "站点与连接历史（打开连接对话框）");
+    connect(historyBtn, &QToolButton::clicked, this, [this] {
+        if (RemoteTab* t = currentTab()) {
+            if (t->connectBtn && t->connectBtn->isEnabled())
+                t->connectBtn->click();
+        }
+    });
+    topLay->addWidget(historyBtn);
+
+    auto* listBtn = makeIconToolButton(topToolbar, UiIcon::List,
+                                       "显示/隐藏传输队列 (Ctrl+J)");
+    connect(listBtn, &QToolButton::clicked, this,
+            &MainWindow::toggleTransferDock);
+    topLay->addWidget(listBtn);
+
+    auto* layoutBtn = makeIconToolButton(topToolbar, UiIcon::Layout,
+                                         "切换双栏排列方向（左右 / 上下）");
+    connect(layoutBtn, &QToolButton::clicked, this, [splitter] {
+        splitter->setOrientation(splitter->orientation() == Qt::Horizontal
+                                     ? Qt::Vertical : Qt::Horizontal);
+    });
+    topLay->addWidget(layoutBtn);
+
+    auto* toolbarSep = new QFrame(topToolbar);
+    toolbarSep->setObjectName("vline");
+    toolbarSep->setFrameShape(QFrame::VLine);
+    toolbarSep->setFixedHeight(18);
+    topLay->addSpacing(6);
+    topLay->addWidget(toolbarSep);
+    topLay->addSpacing(6);
+
     // Membership / account entry pinned to the bottom-left corner
     // (WorkBuddy-style): an avatar + label button that pops a menu.
     accountBtn_ = new QToolButton(this);
@@ -1374,16 +1462,12 @@ void MainWindow::buildUi() {
     auto* wrapLay = new QHBoxLayout(summaryWrap);
     wrapLay->setContentsMargins(12, 4, 12, 10);
     wrapLay->setSpacing(0);
-    auto* queueSummary = new QWidget(summaryWrap);
-    queueSummary->setObjectName("queueSummary");
-    queueSummary->setAttribute(Qt::WA_StyledBackground, true);
-    queueSummary->setStyleSheet(QString("QWidget#queueSummary { background-color: %1; border: 1px solid %2; border-radius: 12px; }").arg(kPanel, kBorder));
-    { QPalette pp = queueSummary->palette(); pp.setColor(QPalette::Window, QColor(kPanel)); queueSummary->setPalette(pp); queueSummary->setAutoFillBackground(true); }
+    auto* queueSummary = makeCard(summaryWrap, "queueSummary");
     auto* summaryLay = new QHBoxLayout(queueSummary);
     summaryLay->setContentsMargins(16, 10, 16, 10);
     summaryLay->setSpacing(14);
     queuedRunLabel_ = new QLabel("进行中 0", queueSummary);
-    queuedRunLabel_->setObjectName("queueStat");
+    queuedRunLabel_->setObjectName("queueChip");
     doneLabel_ = new QLabel("已完成 0", queueSummary);
     doneLabel_->setObjectName("queueStat");
     summaryLay->addWidget(queuedRunLabel_);
@@ -1480,14 +1564,25 @@ MainWindow::RemoteTab* MainWindow::addRemoteTab() {
     pageLay->setContentsMargins(0, 0, 0, 0);
 
     // Address bar + nav/connect buttons.
-    auto* remoteBar = new QWidget(page);
-    remoteBar->setObjectName("addressBar");
-    remoteBar->setAttribute(Qt::WA_StyledBackground, true);
-    remoteBar->setStyleSheet(QString("QWidget#addressBar { background-color: %1; border: 1px solid %2; border-radius: 10px; }").arg(kPanel, kBorder));
-    { QPalette pp = remoteBar->palette(); pp.setColor(QPalette::Window, QColor(kPanel)); remoteBar->setPalette(pp); remoteBar->setAutoFillBackground(true); }
+    auto* remoteBar = makeCard(page, "addressBar", 10);
     auto* remoteBarLay = new QHBoxLayout(remoteBar);
-    remoteBarLay->setContentsMargins(4, 3, 4, 3);
+    remoteBarLay->setContentsMargins(8, 3, 4, 3);
     remoteBarLay->setSpacing(2);
+    // Root chip + separator, then the editable path segment (unchanged
+    // behavior: typing a path and pressing Enter still navigates).
+    auto* remoteCrumb = makeCrumbButton(remoteBar, "站点", QColor(kAccent));
+    remoteCrumb->setProperty("accent", true);
+    remoteCrumb->setToolTip("未连接时打开连接对话框；已连接时返回远端根目录");
+    connect(remoteCrumb, &QToolButton::clicked, this, [this, tab] {
+        if (!tab->model->isConnected()) {
+            if (tab->connectBtn && tab->connectBtn->isEnabled())
+                tab->connectBtn->click();
+        } else {
+            tab->model->enterDir("/");
+        }
+    });
+    remoteBarLay->addWidget(remoteCrumb);
+    remoteBarLay->addWidget(makeCrumbSeparator(remoteBar));
     tab->pathEdit = new QLineEdit(remoteBar);
     tab->pathEdit->setObjectName("pathEdit");
     tab->pathEdit->setPlaceholderText("未连接（点连接按钮打开远端）");
@@ -1571,7 +1666,47 @@ MainWindow::RemoteTab* MainWindow::addRemoteTab() {
     tab->termSplitter->setStretchFactor(0, 1);
     tab->termSplitter->setStretchFactor(1, 0);
     tab->termSplitter->setSizes({400, 160});
-    pageLay->addWidget(tab->termSplitter, 1);
+
+    // The concept keeps both panes informative: before a session exists the
+    // right pane shows a friendly empty state instead of a blank grid.
+    tab->contentStack = new QStackedWidget(page);
+    tab->contentStack->addWidget(tab->termSplitter);
+    auto* emptyState = new QWidget(tab->contentStack);
+    auto* emptyLay = new QVBoxLayout(emptyState);
+    emptyLay->setContentsMargins(16, 16, 16, 16);
+    emptyLay->setSpacing(10);
+    auto* emptyIcon = new QLabel(emptyState);
+    emptyIcon->setObjectName("emptyIcon");
+    emptyIcon->setPixmap(uiIcon(UiIcon::Connect, QColor(kAccent)).pixmap(40, 40));
+    emptyIcon->setAlignment(Qt::AlignCenter);
+    auto* emptyTitle = new QLabel("尚未连接远端站点", emptyState);
+    emptyTitle->setObjectName("emptyTitle");
+    emptyTitle->setAlignment(Qt::AlignCenter);
+    { QPalette pp = emptyTitle->palette();
+      pp.setColor(QPalette::WindowText, QColor(kText)); emptyTitle->setPalette(pp); }
+    auto* emptyHint = new QLabel("选择站点并建立会话后，文件会显示在这里",
+                                 emptyState);
+    emptyHint->setObjectName("emptyHint");
+    emptyHint->setAlignment(Qt::AlignCenter);
+    { QPalette pp = emptyHint->palette();
+      pp.setColor(QPalette::WindowText, QColor(kMuted)); emptyHint->setPalette(pp); }
+    auto* emptyBtn = new QPushButton("连接站点", emptyState);
+    emptyBtn->setObjectName("connectSiteBtn");
+    emptyBtn->setCursor(Qt::PointingHandCursor);
+    connect(emptyBtn, &QPushButton::clicked, this, [tab] {
+        if (tab->connectBtn && tab->connectBtn->isEnabled())
+            tab->connectBtn->click();
+    });
+    emptyLay->addStretch(1);
+    emptyLay->addWidget(emptyIcon);
+    emptyLay->addWidget(emptyTitle);
+    emptyLay->addWidget(emptyHint);
+    emptyLay->addSpacing(8);
+    emptyLay->addWidget(emptyBtn, 0, Qt::AlignCenter);
+    emptyLay->addStretch(1);
+    tab->contentStack->addWidget(emptyState);
+    tab->contentStack->setCurrentIndex(1);   // unconnected on creation
+    pageLay->addWidget(tab->contentStack, 1);
 
     // Drag & drop + F2 rename + context menu (per tab).
     tab->table->setDragEnabled(true);
@@ -1740,6 +1875,17 @@ MainWindow::RemoteTab* MainWindow::addRemoteTab() {
         // Tear down any open terminal shell.
         if (tab->shell) { tab->shell->stop(); }
     });
+
+    // Keep the empty state in sync with the session; registered after the
+    // handlers above so all the button/path updates happen first.
+    auto syncEmptyState = [tab] {
+        if (tab->contentStack)
+            tab->contentStack->setCurrentIndex(
+                tab->model->isConnected() ? 0 : 1);
+    };
+    connect(tab->model, &RemoteFsModel::connected, this, syncEmptyState);
+    connect(tab->model, &RemoteFsModel::disconnected, this, syncEmptyState);
+    connect(tab->model, &RemoteFsModel::connectFailed, this, syncEmptyState);
 
     const int idx = tabs_.size();
     tabs_.append(tab);
