@@ -399,7 +399,16 @@ void ConnectDialog::buildUi() {
     formScroll->setObjectName("connectFormScroll");
     formScroll->setWidgetResizable(true);
     formScroll->setFrameShape(QFrame::NoFrame);
-    formScroll->setWidget(right);
+    // A host with a bottom stretch keeps the form top-aligned: when FTP hides
+    // four rows, the spare height goes *below* the fields instead of being
+    // spread between rows (which made the short form look stretched out).
+    auto* formHost = new QWidget(this);
+    auto* formHostLay = new QVBoxLayout(formHost);
+    formHostLay->setContentsMargins(0, 0, 0, 0);
+    formHostLay->setSpacing(0);
+    formHostLay->addWidget(right, 0);
+    formHostLay->addStretch(1);
+    formScroll->setWidget(formHost);
     formScroll->viewport()->setStyleSheet("background: transparent;");
 
     auto* splitter = new QSplitter(Qt::Horizontal, this);
