@@ -383,6 +383,10 @@ private:
     // overall completion bar.
     QLabel* transferStatLabel_ = nullptr;
     QProgressBar* queueProgress_ = nullptr;
+    // Always-visible bottom summary strip (concept's queue card).
+    QLabel* queuedRunLabel_ = nullptr;
+    QLabel* doneLabel_ = nullptr;
+    QLabel* queueRateLabel_ = nullptr;
 
     // Worker -> UI event buffer. The mutex is held only for a push/swap; the
     // atomic flag makes sure at most one flush lambda is in flight.

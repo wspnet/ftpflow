@@ -905,6 +905,9 @@ void MainWindow::buildUi() {
     // --- local pane (left) --------------------------------------------------
     auto* leftPane = new QWidget(this);
     leftPane->setObjectName("paneCard");
+    leftPane->setAttribute(Qt::WA_StyledBackground, true);
+    leftPane->setStyleSheet(QString("QWidget#paneCard { background-color: %1; border: 1px solid %2; border-radius: 12px; }").arg(kPanel, kBorder));
+    { QPalette pp = leftPane->palette(); pp.setColor(QPalette::Window, QColor(kPanel)); leftPane->setPalette(pp); leftPane->setAutoFillBackground(true); }
     auto* leftLay = new QVBoxLayout(leftPane);
     leftLay->setContentsMargins(8, 8, 8, 8);
     leftLay->setSpacing(6);
@@ -916,6 +919,9 @@ void MainWindow::buildUi() {
     // path input + browse + up, matching the remote pane's own address bar.
     auto* localBar = new QWidget(leftPane);
     localBar->setObjectName("addressBar");
+    localBar->setAttribute(Qt::WA_StyledBackground, true);
+    localBar->setStyleSheet(QString("QWidget#addressBar { background-color: %1; border: 1px solid %2; border-radius: 10px; }").arg(kPanel, kBorder));
+    { QPalette pp = localBar->palette(); pp.setColor(QPalette::Window, QColor(kPanel)); localBar->setPalette(pp); localBar->setAutoFillBackground(true); }
     auto* localBarLay = new QHBoxLayout(localBar);
     localBarLay->setContentsMargins(4, 3, 4, 3);
     localBarLay->setSpacing(2);
@@ -951,7 +957,7 @@ void MainWindow::buildUi() {
     left_ = new QTableView(leftPane);
     left_->setModel(proxy_);
     left_->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
-    left_->verticalHeader()->setDefaultSectionSize(26);
+    left_->verticalHeader()->setDefaultSectionSize(30);
     left_->setShowGrid(false);
     left_->setAlternatingRowColors(true);
     left_->setSelectionBehavior(QAbstractItemView::SelectRows);
@@ -1001,6 +1007,9 @@ void MainWindow::buildUi() {
     // --- remote pane (right): tabbed, one session per tab ------------------
     auto* rightPane = new QWidget(this);
     rightPane->setObjectName("paneCard");
+    rightPane->setAttribute(Qt::WA_StyledBackground, true);
+    rightPane->setStyleSheet(QString("QWidget#paneCard { background-color: %1; border: 1px solid %2; border-radius: 12px; }").arg(kPanel, kBorder));
+    { QPalette pp = rightPane->palette(); pp.setColor(QPalette::Window, QColor(kPanel)); rightPane->setPalette(pp); rightPane->setAutoFillBackground(true); }
     auto* rightLay = new QVBoxLayout(rightPane);
     rightLay->setContentsMargins(8, 8, 8, 8);
     rightLay->setSpacing(6);
@@ -1086,6 +1095,9 @@ void MainWindow::buildUi() {
 
     auto* dockBar = new QWidget(dockBody);
     dockBar->setObjectName("dockBar");
+    dockBar->setAttribute(Qt::WA_StyledBackground, true);
+    dockBar->setStyleSheet(QString("QWidget#dockBar { background-color: %1; border: none; }").arg(kBg));
+    { QPalette pp = dockBar->palette(); pp.setColor(QPalette::Window, QColor(kBg)); dockBar->setPalette(pp); dockBar->setAutoFillBackground(true); }
     auto* dockBarLay = new QHBoxLayout(dockBar);
     dockBarLay->setContentsMargins(6, 4, 6, 4);
     dockBarLay->setSpacing(4);
@@ -1187,6 +1199,9 @@ void MainWindow::buildUi() {
     {
         auto* dockTitle = new QWidget(transferDock_);
         dockTitle->setObjectName("dockTitleBar");
+        dockTitle->setAttribute(Qt::WA_StyledBackground, true);
+        dockTitle->setStyleSheet(QString("QWidget#dockTitleBar { background-color: %1; border: none; }").arg(kBg));
+        { QPalette pp = dockTitle->palette(); pp.setColor(QPalette::Window, QColor(kBg)); dockTitle->setPalette(pp); dockTitle->setAutoFillBackground(true); }
         auto* dockTitleLay = new QHBoxLayout(dockTitle);
         dockTitleLay->setContentsMargins(4, 2, 4, 2);
         dockTitleLay->setSpacing(4);
@@ -1274,15 +1289,20 @@ void MainWindow::buildUi() {
     // rest of buildUi keeps its original construction order.
     auto* topToolbar = new QWidget(this);
     topToolbar->setObjectName("topToolbar");
+    topToolbar->setAttribute(Qt::WA_StyledBackground, true);
+    topToolbar->setStyleSheet(QString("QWidget#topToolbar { background-color: %1; border: none; }").arg(kBg));
+    { QPalette pp = topToolbar->palette(); pp.setColor(QPalette::Window, QColor(kBg)); topToolbar->setPalette(pp); topToolbar->setAutoFillBackground(true); }
     auto* topLay = new QHBoxLayout(topToolbar);
-    topLay->setContentsMargins(10, 4, 10, 4);
-    topLay->setSpacing(4);
+    topLay->setContentsMargins(14, 7, 14, 7);
+    topLay->setSpacing(6);
     shellLay->insertWidget(1, topToolbar);
 
     // Membership / account entry pinned to the bottom-left corner
     // (WorkBuddy-style): an avatar + label button that pops a menu.
     accountBtn_ = new QToolButton(this);
     accountBtn_->setObjectName("accountBtn");
+    accountBtn_->setStyleSheet(QString("color: %1;").arg(kText));
+    { QPalette pp = accountBtn_->palette(); pp.setColor(QPalette::WindowText, QColor(kText)); pp.setColor(QPalette::ButtonText, QColor(kText)); accountBtn_->setPalette(pp); }
     accountBtn_->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     accountBtn_->setPopupMode(QToolButton::InstantPopup);
     accountBtn_->setCursor(Qt::PointingHandCursor);
@@ -1294,6 +1314,8 @@ void MainWindow::buildUi() {
     // auto-hidden or closed, without starting a new transfer.
     auto* transferBtn = new QToolButton(this);
     transferBtn->setObjectName("accountBtn");
+    transferBtn->setStyleSheet(QString("color: %1;").arg(kText));
+    { QPalette pp = transferBtn->palette(); pp.setColor(QPalette::WindowText, QColor(kText)); pp.setColor(QPalette::ButtonText, QColor(kText)); transferBtn->setPalette(pp); }
     transferBtn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     transferBtn->setIcon(uiIcon(UiIcon::Queue,
                                 palette().color(QPalette::Text)));
@@ -1304,10 +1326,29 @@ void MainWindow::buildUi() {
     connect(transferBtn, &QToolButton::clicked, this,
             &MainWindow::toggleTransferDock);
     topLay->addWidget(transferBtn);
-    topLay->addStretch(1);
     auto* toolbarHint = new QLabel("站点 · 会话 · 传输", this);
     toolbarHint->setObjectName("dockHint");
+    toolbarHint->setStyleSheet(QString("color: %1;").arg(kMuted));
+    { QPalette pp = toolbarHint->palette(); pp.setColor(QPalette::WindowText, QColor(kMuted)); pp.setColor(QPalette::ButtonText, QColor(kMuted)); toolbarHint->setPalette(pp); }
     topLay->addWidget(toolbarHint);
+    topLay->addStretch(1);
+    // The concept's blue "连接站点" action. Reusing the current tab's
+    // connect button keeps all connection logic in one place.
+    auto* connectSiteBtn = new QPushButton("连接站点", topToolbar);
+    connectSiteBtn->setObjectName("connectSiteBtn");
+    connectSiteBtn->setStyleSheet(QString("color: %1; font-weight: 600;").arg(kBlue));
+    { QPalette pp = connectSiteBtn->palette(); pp.setColor(QPalette::WindowText, QColor(kBlue)); pp.setColor(QPalette::ButtonText, QColor(kBlue)); connectSiteBtn->setPalette(pp); }
+    connectSiteBtn->setIcon(uiIcon(UiIcon::Connect, QColor(kBlue)));
+    connectSiteBtn->setIconSize(QSize(16, 16));
+    connectSiteBtn->setCursor(Qt::PointingHandCursor);
+    connectSiteBtn->setToolTip("打开连接对话框（选择站点并建立会话）");
+    connect(connectSiteBtn, &QPushButton::clicked, this, [this] {
+        if (RemoteTab* t = currentTab()) {
+            if (t->connectBtn && t->connectBtn->isEnabled())
+                t->connectBtn->click();
+        }
+    });
+    topLay->addWidget(connectSiteBtn);
 
     // Ctrl+J toggles the transfer queue as well.
     auto* transferShortcut = new QShortcut(QKeySequence("Ctrl+J"), this);
@@ -1325,16 +1366,42 @@ void MainWindow::buildUi() {
     // Permanent (right-side) widgets are never squeezed by the long
     // statusLabel_ and are never covered by a temporary showMessage().
     statusBar()->addPermanentWidget(transferStatLabel_);
-    queueProgress_ = new QProgressBar(this);
+
+    // Always-visible queue summary card: the concept's bottom progress strip.
+    // It stays on screen even when the detailed transfer dock is hidden, so
+    // the workspace never ends in an abrupt empty edge.
+    auto* summaryWrap = new QWidget(this);
+    auto* wrapLay = new QHBoxLayout(summaryWrap);
+    wrapLay->setContentsMargins(12, 4, 12, 10);
+    wrapLay->setSpacing(0);
+    auto* queueSummary = new QWidget(summaryWrap);
+    queueSummary->setObjectName("queueSummary");
+    queueSummary->setAttribute(Qt::WA_StyledBackground, true);
+    queueSummary->setStyleSheet(QString("QWidget#queueSummary { background-color: %1; border: 1px solid %2; border-radius: 12px; }").arg(kPanel, kBorder));
+    { QPalette pp = queueSummary->palette(); pp.setColor(QPalette::Window, QColor(kPanel)); queueSummary->setPalette(pp); queueSummary->setAutoFillBackground(true); }
+    auto* summaryLay = new QHBoxLayout(queueSummary);
+    summaryLay->setContentsMargins(16, 10, 16, 10);
+    summaryLay->setSpacing(14);
+    queuedRunLabel_ = new QLabel("进行中 0", queueSummary);
+    queuedRunLabel_->setObjectName("queueStat");
+    doneLabel_ = new QLabel("已完成 0", queueSummary);
+    doneLabel_->setObjectName("queueStat");
+    summaryLay->addWidget(queuedRunLabel_);
+    summaryLay->addWidget(doneLabel_);
+    summaryLay->addSpacing(6);
+    queueProgress_ = new QProgressBar(queueSummary);
     queueProgress_->setObjectName("queueProgressBar");
     queueProgress_->setRange(0, 100);
     queueProgress_->setValue(0);
     queueProgress_->setTextVisible(false);
-    queueProgress_->setFixedWidth(90);
-    queueProgress_->setFixedHeight(12);
+    queueProgress_->setFixedHeight(10);
     queueProgress_->setToolTip(QStringLiteral("本批传输的整体完成度"));
-    queueProgress_->setVisible(false);
-    statusBar()->addPermanentWidget(queueProgress_);
+    summaryLay->addWidget(queueProgress_, 1);
+    queueRateLabel_ = new QLabel("就绪", queueSummary);
+    queueRateLabel_->setObjectName("queueRate");
+    summaryLay->addWidget(queueRateLabel_);
+    wrapLay->addWidget(queueSummary);
+    shellLay->addWidget(summaryWrap);
 
     // Startup placeholder; refreshStatusBar() takes over on the first
     // directory change. Engine diagnostics belong in the message log, not
@@ -1415,6 +1482,9 @@ MainWindow::RemoteTab* MainWindow::addRemoteTab() {
     // Address bar + nav/connect buttons.
     auto* remoteBar = new QWidget(page);
     remoteBar->setObjectName("addressBar");
+    remoteBar->setAttribute(Qt::WA_StyledBackground, true);
+    remoteBar->setStyleSheet(QString("QWidget#addressBar { background-color: %1; border: 1px solid %2; border-radius: 10px; }").arg(kPanel, kBorder));
+    { QPalette pp = remoteBar->palette(); pp.setColor(QPalette::Window, QColor(kPanel)); remoteBar->setPalette(pp); remoteBar->setAutoFillBackground(true); }
     auto* remoteBarLay = new QHBoxLayout(remoteBar);
     remoteBarLay->setContentsMargins(4, 3, 4, 3);
     remoteBarLay->setSpacing(2);
@@ -1474,7 +1544,7 @@ MainWindow::RemoteTab* MainWindow::addRemoteTab() {
     tab->table = new QTableView(page);
     tab->table->setModel(tab->proxy);
     tab->table->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
-    tab->table->verticalHeader()->setDefaultSectionSize(26);
+    tab->table->verticalHeader()->setDefaultSectionSize(30);
     tab->table->setShowGrid(false);
     tab->table->setAlternatingRowColors(true);
     tab->table->setSelectionBehavior(QAbstractItemView::SelectRows);
@@ -3895,14 +3965,21 @@ void MainWindow::updateTransferTabCounts() {
 
     if (!transferStatLabel_ || !queueProgress_) return;
     const int total = waiting + running + failed + done;
+    const QLocale loc;
+    auto n = [&loc](int v) { return loc.toString((qlonglong)v); };
+    // The always-visible summary strip mirrors the live queue counts.
+    if (queuedRunLabel_)
+        queuedRunLabel_->setText(
+            QStringLiteral("进行中 %1").arg(n(waiting + running)));
+    if (doneLabel_)
+        doneLabel_->setText(QStringLiteral("已完成 %1").arg(n(done)));
     const bool scanning = activeScans_ > 0;
     const bool live = scanning || waiting > 0 || running > 0;
     if (!scanning && total == 0) {
         transferStatLabel_->hide();
-        queueProgress_->hide();
+        queueProgress_->setValue(0);   // keep the strip intact when idle
+        if (queueRateLabel_) queueRateLabel_->setText("就绪");
     } else {
-        const QLocale loc;
-        auto n = [&loc](int v) { return loc.toString((qlonglong)v); };
         const qint64 found = scanFound_.load(std::memory_order_relaxed);
         QString text;
         if (scanning) {
@@ -3937,6 +4014,8 @@ void MainWindow::updateTransferTabCounts() {
             QStringLiteral("本批已完成 %1 / %2 个文件 (%3%)")
                 .arg(n(done)).arg(n(denom)).arg(n(pct)));
         queueProgress_->show();
+        if (queueRateLabel_)
+            queueRateLabel_->setText(QStringLiteral("完成 %1%").arg(pct));
     }
     // Nothing is transferring and no scan is running: stop the repeating
     // timer so an idle window does no work. The next event restarts it.

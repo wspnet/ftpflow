@@ -83,7 +83,8 @@ int main(int argc, char** argv) {
     ftpflow::prewarmFileIcons();
 
     ftpflow::MainWindow win(nullptr, anotherInstanceRunning);
-    win.resize(1180, 720);
+    win.resize(1360, 860);
+    win.setMinimumSize(1080, 680);
 
     // Round the corners of every dialog that opens during the session so the
     // whole app matches (message boxes, file dialogs, input dialogs, ...).

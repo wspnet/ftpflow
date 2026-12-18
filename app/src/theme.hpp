@@ -23,20 +23,20 @@ namespace ftpflow {
 
 // ---- Surfaces (light, low-chroma, card-based) ------------------------------
 inline const char* kBg = "#ffffff";          // window / page
-inline const char* kPanel = "#f7f9fc";       // cards, title bar, docks
+inline const char* kPanel = "#edf3fa";       // cards, title bar, docks
 inline const char* kSurface = "#ffffff";     // raised controls, buttons
-inline const char* kSurfaceHi = "#eff4f9";   // hover / active raised
+inline const char* kSurfaceHi = "#e8f1f9";   // hover / active raised
 inline const char* kField = "#ffffff";       // inputs, table background
-inline const char* kBorder = "#e5eaf0";      // hairline borders
-inline const char* kBorderStrong = "#d5dee8"; // emphasized dividers
+inline const char* kBorder = "#dde5ee";      // hairline borders
+inline const char* kBorderStrong = "#c4d0dd"; // emphasized dividers
 
 // ---- Text / semantics -----------------------------------------------------
 inline const char* kText = "#1f2a37";        // primary text
-inline const char* kMuted = "#8b97a6";       // secondary text
+inline const char* kMuted = "#4a5a6a";       // secondary text (readable on white)
 inline const char* kAccent = "#00a870";      // green brand / success / progress
 inline const char* kAccentDim = "#e8f7f0";   // pale green chips / badges
-inline const char* kSelection = "#e9f2ff";   // pale blue selection
-inline const char* kHover = "#eff4f9";       // hover background
+inline const char* kSelection = "#e4efff";   // pale blue selection
+inline const char* kHover = "#eef4fa";       // hover background
 inline const char* kDanger = "#e5534b";      // error / destructive
 inline const char* kSuccess = "#00a870";     // connected / done
 inline const char* kWarning = "#d9932b";     // attention / partial
@@ -66,11 +66,11 @@ inline QPalette appPalette() {
     p.setColor(QPalette::ToolTipBase, surface);
     p.setColor(QPalette::ToolTipText, text);
     p.setColor(QPalette::Link, blue);
-    p.setColor(QPalette::Disabled, QPalette::Text, QColor("#aeb7c2"));
-    p.setColor(QPalette::Disabled, QPalette::ButtonText, QColor("#aeb7c2"));
-    p.setColor(QPalette::Disabled, QPalette::WindowText, QColor("#aeb7c2"));
+    p.setColor(QPalette::Disabled, QPalette::Text, QColor("#9aa6b3"));
+    p.setColor(QPalette::Disabled, QPalette::ButtonText, QColor("#9aa6b3"));
+    p.setColor(QPalette::Disabled, QPalette::WindowText, QColor("#9aa6b3"));
     p.setColor(QPalette::Disabled, QPalette::PlaceholderText,
-               QColor("#c2cad3"));
+               QColor("#aeb9c5"));
 
     p.setColor(QPalette::Mid, border);
     p.setColor(QPalette::Dark, QColor("#c9d3de"));
@@ -78,38 +78,36 @@ inline QPalette appPalette() {
     return p;
 }
 
-// Global QSS stylesheet. Placeholders are supplied by the .arg() call at the
-// bottom; keep their order in sync when adding new tokens.
-// %1 bg  %2 text  %3 field  %4 panel  %5 border  %6 selection  %7 hover
-// %8 muted  %9 accent(green)  %10 danger  %11 surface  %12 borderStrong
-// %13 blue
+// Global QSS stylesheet. Named tokens are substituted with a replace chain at
+// the bottom (QString::arg would corrupt the two-digit %10..%13 placeholders).
 inline QString appStyleSheet() {
-    return QStringLiteral(R"QSS(
+    QString qss = QStringLiteral(R"QSS(
 QWidget {
-    background-color: %1;
-    color: %2;
+    background-color: @panel@;
+    color: @text@;
     font-family: "Segoe UI", "Microsoft YaHei", sans-serif;
     font-size: 10pt;
 }
+QLabel { background: transparent; }
 QMainWindow, QDialog {
-    background-color: %1;
+    background-color: @bg@;
 }
 
 /* ---- Window chrome ----------------------------------------------------- */
 QWidget#titleBar, QWidget#dialogTitleBar {
-    background-color: %1;
-    border-bottom: 1px solid %5;
+    background-color: @bg@;
+    border-bottom: 1px solid @border@;
 }
 QLabel#titleBarText {
     background: transparent;
-    color: %2;
+    color: @text@;
     font-size: 10.5pt;
     font-weight: 600;
     padding-left: 2px;
 }
 QLabel#statusBadge {
     background-color: #e8f7f0;
-    color: %9;
+    color: @accent@;
     border: 1px solid #cdebdc;
     border-radius: 11px;
     padding: 3px 11px;
@@ -122,35 +120,35 @@ QToolButton#titleBarBtn {
     border-radius: 4px;
     margin: 0 1px;
 }
-QToolButton#titleBarBtn:hover { background-color: %7; }
-QToolButton#titleBarBtn:pressed { background-color: %12; }
+QToolButton#titleBarBtn:hover { background-color: @hover@; }
+QToolButton#titleBarBtn:pressed { background-color: @borderStrong@; }
 QToolButton#titleBarCloseBtn:hover { background-color: #e5534b; }
 
 /* ---- Top toolbar / account -------------------------------------------- */
 QWidget#topToolbar {
-    background-color: %1;
-    border-bottom: 1px solid %5;
+    background-color: @bg@;
+    border-bottom: 1px solid @border@;
 }
 QToolButton#accountBtn {
     background: transparent;
     border: none;
     border-radius: 8px;
-    color: %8;
+    color: @muted@;
     padding: 4px 10px;
     font-size: 9.5pt;
 }
-QToolButton#accountBtn:hover { background-color: %7; color: %2; }
+QToolButton#accountBtn:hover { background-color: @hover@; color: @text@; }
 QToolButton#accountBtn::menu-indicator { image: none; }
 QWidget#accountMenuHeader { background: transparent; }
 QLabel#accountMenuName {
     background: transparent;
-    color: %2;
+    color: @text@;
     font-size: 11pt;
     font-weight: 600;
 }
 QLabel#accountMenuBadge {
     background: transparent;
-    color: %9;
+    color: @accent@;
     font-size: 9pt;
 }
 
@@ -166,14 +164,14 @@ QPushButton#iconBtn, QToolButton#iconBtn {
     max-height: 30px;
 }
 QPushButton#iconBtn:hover, QToolButton#iconBtn:hover {
-    background-color: %7;
-    border: 1px solid %5;
+    background-color: @hover@;
+    border: 1px solid @border@;
 }
 QPushButton#iconBtn:pressed, QToolButton#iconBtn:pressed {
-    background-color: %12;
+    background-color: @borderStrong@;
 }
 QPushButton#iconBtn:focus, QToolButton#iconBtn:focus {
-    border: 1px solid %13;
+    border: 1px solid @blue@;
 }
 QPushButton#iconBtn:disabled, QToolButton#iconBtn:disabled {
     background-color: transparent;
@@ -183,42 +181,58 @@ QPushButton#iconBtn:disabled, QToolButton#iconBtn:disabled {
 /* Blue outlined accent action (the concept's "连接站点" button). */
 QPushButton#primaryBtn {
     background-color: #eff6ff;
-    color: %13;
+    color: @blue@;
     font-weight: 600;
     border: 1px solid #a9c9fb;
     border-radius: 8px;
     padding: 6px;
     min-width: 34px;
 }
-QPushButton#primaryBtn:hover { background-color: #dceaff; border: 1px solid %13; }
+QPushButton#primaryBtn:hover { background-color: #dceaff; border: 1px solid @blue@; }
 QPushButton#primaryBtn:pressed { background-color: #c8ddfc; }
 QPushButton#primaryBtn:disabled {
-    background-color: %4;
+    background-color: @panel@;
     color: #aeb7c2;
-    border: 1px solid %5;
+    border: 1px solid @border@;
 }
+
+/* The concept's blue "连接站点" action in the top toolbar. */
+QPushButton#connectSiteBtn {
+    background-color: #eff6ff;
+    color: @blue@;
+    font-weight: 600;
+    font-size: 9.5pt;
+    border: 1px solid #a9c9fb;
+    border-radius: 8px;
+    padding: 6px 16px;
+}
+QPushButton#connectSiteBtn:hover {
+    background-color: #dceaff;
+    border: 1px solid @blue@;
+}
+QPushButton#connectSiteBtn:pressed { background-color: #c8ddfc; }
 
 /* ---- Pane cards / breadcrumb bars -------------------------------------- */
 QWidget#paneCard {
-    background-color: %4;
-    border: 1px solid %5;
+    background-color: @panel@;
+    border: 1px solid @border@;
     border-radius: 12px;
 }
 QLabel#paneTitle {
     background-color: transparent;
-    color: %2;
+    color: @text@;
     font-size: 9.5pt;
     font-weight: 600;
     padding: 2px 2px;
 }
 QWidget#paneHeader {
-    background-color: %1;
-    border: 1px solid %5;
+    background-color: @bg@;
+    border: 1px solid @border@;
     border-radius: 10px;
 }
 QWidget#addressBar {
-    background-color: %4;
-    border: 1px solid %5;
+    background-color: @panel@;
+    border: 1px solid @border@;
     border-radius: 10px;
 }
 QWidget#addressBar:focus-within { border: 1px solid #a9c9fb; }
@@ -226,13 +240,13 @@ QToolButton#crumbBtn {
     background: transparent;
     border: none;
     border-radius: 6px;
-    color: %8;
+    color: @muted@;
     padding: 3px 6px;
     font-size: 9.5pt;
 }
-QToolButton#crumbBtn:hover { background-color: %7; color: %13; }
+QToolButton#crumbBtn:hover { background-color: @hover@; color: @blue@; }
 QFrame#vline {
-    background-color: %12;
+    background-color: @borderStrong@;
     border: none;
     max-width: 1px;
     min-width: 1px;
@@ -240,13 +254,13 @@ QFrame#vline {
 
 /* ---- Tables (inside cards: borderless, airy rows) ---------------------- */
 QTableView, QTreeView, QListView, QListWidget {
-    background-color: %1;
-    alternate-background-color: %4;
-    border: none;
-    border-radius: 8px;
+    background-color: @bg@;
+    alternate-background-color: @panel@;
+    border: 1px solid @border@;
+    border-radius: 10px;
     gridline-color: transparent;
-    selection-background-color: %6;
-    selection-color: %2;
+    selection-background-color: @selection@;
+    selection-color: @text@;
     outline: none;
 }
 QTableView::item, QTreeView::item, QListWidget::item {
@@ -254,28 +268,28 @@ QTableView::item, QTreeView::item, QListWidget::item {
     border: none;
 }
 QTableView::item:hover, QTreeView::item:hover, QListWidget::item:hover {
-    background-color: %7;
+    background-color: @hover@;
 }
 QTableView::item:selected, QTreeView::item:selected, QListWidget::item:selected {
-    background-color: %6;
-    color: %2;
-    border-left: 3px solid %13;
+    background-color: @selection@;
+    color: @text@;
+    border-left: 3px solid @blue@;
 }
 QHeaderView::section {
     background-color: transparent;
-    color: %8;
+    color: @text@;
     border: none;
-    border-bottom: 1px solid %5;
+    border-bottom: 1px solid @border@;
     padding: 9px 10px;
-    font-size: 9pt;
+    font-size: 9.5pt;
     font-weight: 600;
 }
-QHeaderView::section:hover { background-color: %7; color: %2; }
+QHeaderView::section:hover { background-color: @hover@; color: @text@; }
 
 /* ---- Inputs ------------------------------------------------------------ */
 QLineEdit, QComboBox, QSpinBox, QTextEdit, QPlainTextEdit {
-    background-color: %1;
-    border: 1px solid %12;
+    background-color: @bg@;
+    border: 1px solid @borderStrong@;
     border-radius: 8px;
     padding: 6px 10px;
     selection-background-color: #cfe0ff;
@@ -286,11 +300,11 @@ QLineEdit:hover, QComboBox:hover, QSpinBox:hover {
 }
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus,
 QTextEdit:focus, QPlainTextEdit:focus {
-    border: 1px solid %13;
+    border: 1px solid @blue@;
 }
 QLineEdit:disabled, QComboBox:disabled, QSpinBox:disabled {
     color: #aeb7c2;
-    background-color: %4;
+    background-color: @panel@;
 }
 QLineEdit[ftpflowInlineEdit="true"] {
     padding: 0 4px;
@@ -300,12 +314,12 @@ QLineEdit#pathEdit {
     background: transparent;
     border: none;
     padding: 4px 6px;
-    color: %2;
+    color: @text@;
 }
 QLineEdit#pathEdit:focus, QLineEdit#pathEdit:hover { border: none; }
 QLineEdit[readOnly="true"] {
     background-color: transparent;
-    color: %8;
+    color: @muted@;
     border: 1px solid transparent;
 }
 QComboBox::drop-down, QSpinBox::up-button, QSpinBox::down-button {
@@ -313,79 +327,79 @@ QComboBox::drop-down, QSpinBox::up-button, QSpinBox::down-button {
     width: 16px;
 }
 QComboBox QAbstractItemView {
-    background-color: %1;
-    border: 1px solid %12;
+    background-color: @bg@;
+    border: 1px solid @borderStrong@;
     border-radius: 8px;
-    selection-background-color: %6;
-    selection-color: %2;
+    selection-background-color: @selection@;
+    selection-color: @text@;
     padding: 4px;
 }
 
 /* ---- Buttons ----------------------------------------------------------- */
 QPushButton {
-    background-color: %1;
-    border: 1px solid %12;
+    background-color: @bg@;
+    border: 1px solid @borderStrong@;
     border-radius: 8px;
     padding: 6px 14px;
     font-size: 9.5pt;
-    color: %2;
+    color: @text@;
 }
-QPushButton:hover { background-color: %7; border: 1px solid #a9c9fb; }
+QPushButton:hover { background-color: @hover@; border: 1px solid #a9c9fb; }
 QPushButton:pressed { background-color: #dceaff; }
-QPushButton:focus { border: 1px solid %13; }
+QPushButton:focus { border: 1px solid @blue@; }
 QPushButton:disabled {
     color: #aeb7c2;
-    background-color: %4;
-    border: 1px solid %5;
+    background-color: @panel@;
+    border: 1px solid @border@;
 }
 QPushButton[accent="true"] {
-    background-color: %9;
+    background-color: @accent@;
     color: #ffffff;
     font-weight: 600;
     border: none;
 }
 QPushButton[accent="true"]:hover { background-color: #009464; }
 QPushButton[danger="true"] {
-    background-color: %10;
+    background-color: @danger@;
     color: #ffffff;
     font-weight: 600;
     border: none;
 }
 QPushButton#emergencyStopBtn {
-    color: %10;
+    color: @danger@;
     font-weight: 600;
     border: 1px solid #f3c4c1;
     background-color: #fff6f5;
 }
 QPushButton#emergencyStopBtn:hover {
-    background-color: %10;
+    background-color: @danger@;
     color: #ffffff;
 }
 
 /* ---- Menus ------------------------------------------------------------- */
-QMenuBar { background-color: %1; border-bottom: 1px solid %5; }
-QMenuBar::item:selected { background-color: %7; }
+QMenuBar { background-color: @bg@; border-bottom: 1px solid @border@; }
+QMenuBar::item:selected { background-color: @hover@; }
 QMenu {
-    background-color: %1;
-    border: 1px solid %12;
+    background-color: @bg@;
+    border: 1px solid @borderStrong@;
     border-radius: 10px;
     padding: 5px;
 }
-QMenu::item { padding: 6px 26px 6px 22px; border-radius: 5px; color: %2; }
-QMenu::item:selected { background-color: %6; color: %13; }
+QMenu::item { padding: 6px 26px 6px 22px; border-radius: 5px; color: @text@; }
+QMenu::item:selected { background-color: @selection@; color: @blue@; }
 QMenu::item:disabled { color: #aeb7c2; }
-QMenu::separator { height: 1px; background-color: %5; margin: 5px 8px; }
+QMenu::separator { height: 1px; background-color: @border@; margin: 5px 8px; }
 
 /* ---- Tabs -------------------------------------------------------------- */
 QTabWidget::pane {
-    background-color: %1;
+    background-color: @bg@;
     border: none;
     top: -1px;
 }
 QTabBar { background: transparent; border: none; }
 QTabBar::tab {
     background: transparent;
-    color: %8;
+    color: @muted@;
     border: none;
     border-bottom: 2px solid transparent;
     border-radius: 0;
@@ -393,49 +407,49 @@ QTabBar::tab {
     margin-right: 2px;
     font-size: 9.5pt;
 }
-QTabBar::tab:hover:!selected { background-color: %7; color: %2; }
+QTabBar::tab:hover:!selected { background-color: @hover@; color: @text@; }
 QTabBar::tab:selected {
     background-color: transparent;
-    color: %13;
+    color: @blue@;
     font-weight: 600;
-    border-bottom: 2px solid %13;
+    border-bottom: 2px solid @blue@;
 }
 QTabBar::tab:last {
     padding: 7px 9px;
     margin-left: 6px;
     background: transparent;
-    color: %8;
+    color: @muted@;
     border-bottom: 2px solid transparent;
 }
-QTabBar::tab:last:hover { background-color: %7; color: %13; }
+QTabBar::tab:last:hover { background-color: @hover@; color: @blue@; }
 QToolButton#tabCloseBtn {
     background: transparent;
     border: none;
     border-radius: 4px;
     padding: 2px;
 }
-QToolButton#tabCloseBtn:hover { background-color: %7; }
+QToolButton#tabCloseBtn:hover { background-color: @hover@; }
 
 /* ---- Dock / queue ------------------------------------------------------ */
 QDockWidget { titlebar-close-icon: none; titlebar-normal-icon: none; }
 QDockWidget::title {
-    background-color: %1;
+    background-color: @bg@;
     padding: 6px;
-    border-bottom: 1px solid %5;
+    border-bottom: 1px solid @border@;
     font-weight: 600;
 }
-QWidget#dockTitleBar { background-color: %1; border-bottom: 1px solid %5; }
+QWidget#dockTitleBar { background-color: @bg@; border-bottom: 1px solid @border@; }
 QToolButton#dockCloseBtn {
     background: transparent;
     border: none;
     border-radius: 5px;
     margin: 2px;
 }
-QToolButton#dockCloseBtn:hover { background-color: %7; }
-QWidget#dockBar { background-color: %1; border-top: 1px solid %5; }
+QToolButton#dockCloseBtn:hover { background-color: @hover@; }
+QWidget#dockBar { background-color: @bg@; border-top: 1px solid @border@; }
 QLabel#dockHint {
     background: transparent;
-    color: %8;
+    color: @muted@;
     font-size: 9pt;
     padding: 0 2px;
 }
@@ -445,29 +459,47 @@ QPushButton#segBtn {
     border-radius: 6px;
     padding: 4px 10px;
     font-size: 9pt;
-    color: %8;
+    color: @muted@;
 }
-QPushButton#segBtn:hover { background-color: %7; color: %2; }
+QPushButton#segBtn:hover { background-color: @hover@; color: @text@; }
 QPushButton#segBtn:checked {
-    background-color: %6;
+    background-color: @selection@;
     border: 1px solid #c5dcff;
-    color: %13;
+    color: @blue@;
     font-weight: 600;
+}
+
+/* ---- Always-visible queue summary card (concept's bottom strip) -------- */
+QWidget#queueSummary {
+    background-color: @panel@;
+    border: 1px solid @border@;
+    border-radius: 12px;
+}
+QLabel#queueStat {
+    background: transparent;
+    color: @text@;
+    font-size: 9.5pt;
+    font-weight: 600;
+}
+QLabel#queueRate {
+    background: transparent;
+    color: @muted@;
+    font-size: 9pt;
 }
 
 /* ---- Status bar -------------------------------------------------------- */
 QStatusBar {
-    background-color: %1;
-    border-top: 1px solid %5;
-    color: %8;
+    background-color: @bg@;
+    border-top: 1px solid @border@;
+    color: @muted@;
     font-size: 9pt;
 }
-QStatusBar QLabel { color: %8; background: transparent; }
-QLabel#transferStatLabel { color: %9; font-weight: 600; }
+QStatusBar QLabel { color: @muted@; background: transparent; }
+QLabel#transferStatLabel { color: @accent@; font-weight: 600; }
 QToolTip {
-    background-color: %1;
-    color: %2;
-    border: 1px solid %12;
+    background-color: @bg@;
+    color: @text@;
+    border: 1px solid @borderStrong@;
     border-radius: 8px;
     padding: 5px 8px;
     font-size: 9pt;
@@ -505,33 +537,45 @@ QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
 
 /* ---- Progress / checks ------------------------------------------------- */
 QProgressBar {
-    background-color: %4;
-    border: 1px solid %5;
+    background-color: @panel@;
+    border: 1px solid @border@;
     border-radius: 6px;
     text-align: center;
-    color: %2;
+    color: @text@;
     font-size: 9pt;
 }
-QProgressBar::chunk { background-color: %9; border-radius: 5px; }
+QProgressBar::chunk { background-color: @accent@; border-radius: 5px; }
 QProgressBar#queueProgressBar { border: none; background-color: #e3ecf5; }
-QProgressBar#queueProgressBar::chunk { background-color: %9; border-radius: 6px; }
-QCheckBox, QRadioButton { color: %2; spacing: 7px; }
+QProgressBar#queueProgressBar::chunk { background-color: @accent@; border-radius: 6px; }
+QCheckBox, QRadioButton { color: @text@; spacing: 7px; }
 QCheckBox::indicator, QRadioButton::indicator {
     width: 16px; height: 16px;
-    background-color: %1;
-    border: 1px solid %12;
+    background-color: @bg@;
+    border: 1px solid @borderStrong@;
     border-radius: 4px;
 }
 QCheckBox::indicator:hover, QRadioButton::indicator:hover {
-    border: 1px solid %13;
+    border: 1px solid @blue@;
 }
 QCheckBox::indicator:checked, QRadioButton::indicator:checked {
-    background-color: %9;
-    border: 1px solid %9;
+    background-color: @accent@;
+    border: 1px solid @accent@;
 }
-)QSS")
-        .arg(kBg, kText, kField, kPanel, kBorder, kSelection, kHover,
-             kMuted, kAccent, kDanger, kSurface, kBorderStrong, kBlue);
+)QSS");
+    qss.replace("@bg@", kBg)
+        .replace("@text@", kText)
+        .replace("@field@", kField)
+        .replace("@panel@", kPanel)
+        .replace("@border@", kBorder)
+        .replace("@selection@", kSelection)
+        .replace("@hover@", kHover)
+        .replace("@muted@", kMuted)
+        .replace("@accent@", kAccent)
+        .replace("@danger@", kDanger)
+        .replace("@surface@", kSurface)
+        .replace("@borderStrong@", kBorderStrong)
+        .replace("@blue@", kBlue);
+    return qss;
 }
 
 // Apply the light theme to the running application.
