@@ -1430,7 +1430,7 @@ void MainWindow::buildUi() {
     connectSiteBtn->setIcon(uiIcon(UiIcon::Connect, QColor(kBlue)));
     connectSiteBtn->setIconSize(QSize(16, 16));
     connectSiteBtn->setCursor(Qt::PointingHandCursor);
-    connectSiteBtn->setToolTip("打开连接对话框（选择站点并建立会话）");
+    connectSiteBtn->setToolTip("打开连接对话框（选择站点并建立会话）· Ctrl+N");
     connect(connectSiteBtn, &QPushButton::clicked, this, [this] {
         if (RemoteTab* t = currentTab()) {
             if (t->connectBtn && t->connectBtn->isEnabled())
@@ -1443,6 +1443,41 @@ void MainWindow::buildUi() {
     auto* transferShortcut = new QShortcut(QKeySequence("Ctrl+J"), this);
     connect(transferShortcut, &QShortcut::activated, this,
             &MainWindow::toggleTransferDock);
+
+    // File-manager style keyboard navigation for the active session tab.
+    auto* focusPathShortcut = new QShortcut(QKeySequence("Ctrl+L"), this);
+    connect(focusPathShortcut, &QShortcut::activated, this, [this] {
+        if (RemoteTab* t = currentTab()) {
+            if (!t->pathEdit->isReadOnly()) {
+                t->pathEdit->setFocus();
+                t->pathEdit->selectAll();
+            }
+        }
+    });
+    auto* upShortcut = new QShortcut(QKeySequence("Alt+Up"), this);
+    connect(upShortcut, &QShortcut::activated, this, [this] {
+        if (RemoteTab* t = currentTab()) {
+            if (t->upBtn && t->upBtn->isEnabled()) t->upBtn->click();
+        }
+    });
+    auto* refreshShortcut = new QShortcut(QKeySequence("F5"), this);
+    connect(refreshShortcut, &QShortcut::activated, this, [this] {
+        if (RemoteTab* t = currentTab()) {
+            if (t->refreshBtn && t->refreshBtn->isEnabled()) t->refreshBtn->click();
+        }
+    });
+    auto* newConnShortcut = new QShortcut(QKeySequence("Ctrl+N"), this);
+    connect(newConnShortcut, &QShortcut::activated, this, [this] {
+        if (RemoteTab* t = currentTab()) {
+            if (t->connectBtn && t->connectBtn->isEnabled())
+                t->connectBtn->click();
+        }
+    });
+    auto* closeTabShortcut = new QShortcut(QKeySequence("Ctrl+W"), this);
+    connect(closeTabShortcut, &QShortcut::activated, this, [this] {
+        const int i = remoteTabs_->currentIndex();
+        if (i >= 0 && i < tabs_.size()) onTabClosed(i);
+    });
 
     statusLabel_ = new QLabel(this);
     statusBar()->addWidget(statusLabel_, 1);
@@ -1586,7 +1621,7 @@ MainWindow::RemoteTab* MainWindow::addRemoteTab() {
     remoteBarLay->addWidget(makeCrumbSeparator(remoteBar));
     tab->pathEdit = new QLineEdit(remoteBar);
     tab->pathEdit->setObjectName("pathEdit");
-    tab->pathEdit->setPlaceholderText("未连接（点连接按钮打开远端）");
+    tab->pathEdit->setPlaceholderText("未连接（Ctrl+N 打开连接，Ctrl+L 定位路径栏）");
     tab->pathEdit->setReadOnly(true);
     tab->pathEdit->setClearButtonEnabled(true);
     const QColor glyph = palette().color(QPalette::Text);
@@ -1606,11 +1641,11 @@ MainWindow::RemoteTab* MainWindow::addRemoteTab() {
     tab->connectBtn->setObjectName("primaryBtn");
     tab->connectBtn->setIcon(uiIcon(UiIcon::Connect, QColor(kBlue)));
     tab->connectBtn->setIconSize(glyphSize);
-    tab->connectBtn->setToolTip("连接...");
+    tab->connectBtn->setToolTip("连接... (Ctrl+N)");
     tab->connectBtn->setCursor(Qt::PointingHandCursor);
     tab->disconnectBtn = makeIconBtn(UiIcon::Disconnect, "断开连接");
-    tab->upBtn = makeIconBtn(UiIcon::Up, "返回上一级");
-    tab->refreshBtn = makeIconBtn(UiIcon::Refresh, "刷新当前目录");
+    tab->upBtn = makeIconBtn(UiIcon::Up, "返回上一级 (Alt+Up)");
+    tab->refreshBtn = makeIconBtn(UiIcon::Refresh, "刷新当前目录 (F5)");
     tab->cmdBtn = makeIconBtn(UiIcon::Command,
                               "在服务器上执行 shell 命令（复用当前连接）");
     // The terminal button's label toggles between 终端 / 关闭终端 elsewhere,
@@ -1680,30 +1715,31 @@ MainWindow::RemoteTab* MainWindow::addRemoteTab() {
     emptyIcon->setObjectName("emptyIcon");
     emptyIcon->setPixmap(uiIcon(UiIcon::Connect, QColor(kAccent)).pixmap(40, 40));
     emptyIcon->setAlignment(Qt::AlignCenter);
-    auto* emptyTitle = new QLabel("尚未连接远端站点", emptyState);
-    emptyTitle->setObjectName("emptyTitle");
-    emptyTitle->setAlignment(Qt::AlignCenter);
-    { QPalette pp = emptyTitle->palette();
-      pp.setColor(QPalette::WindowText, QColor(kText)); emptyTitle->setPalette(pp); }
-    auto* emptyHint = new QLabel("选择站点并建立会话后，文件会显示在这里",
-                                 emptyState);
-    emptyHint->setObjectName("emptyHint");
-    emptyHint->setAlignment(Qt::AlignCenter);
-    { QPalette pp = emptyHint->palette();
-      pp.setColor(QPalette::WindowText, QColor(kMuted)); emptyHint->setPalette(pp); }
-    auto* emptyBtn = new QPushButton("连接站点", emptyState);
-    emptyBtn->setObjectName("connectSiteBtn");
-    emptyBtn->setCursor(Qt::PointingHandCursor);
-    connect(emptyBtn, &QPushButton::clicked, this, [tab] {
+    tab->emptyTitle = new QLabel("尚未连接远端站点", emptyState);
+    tab->emptyTitle->setObjectName("emptyTitle");
+    tab->emptyTitle->setAlignment(Qt::AlignCenter);
+    { QPalette pp = tab->emptyTitle->palette();
+      pp.setColor(QPalette::WindowText, QColor(kText)); tab->emptyTitle->setPalette(pp); }
+    tab->emptyHint = new QLabel("选择站点并建立会话后，文件会显示在这里",
+                                emptyState);
+    tab->emptyHint->setObjectName("emptyHint");
+    tab->emptyHint->setAlignment(Qt::AlignCenter);
+    tab->emptyHint->setWordWrap(true);
+    { QPalette pp = tab->emptyHint->palette();
+      pp.setColor(QPalette::WindowText, QColor(kMuted)); tab->emptyHint->setPalette(pp); }
+    tab->emptyBtn = new QPushButton("连接站点", emptyState);
+    tab->emptyBtn->setObjectName("connectSiteBtn");
+    tab->emptyBtn->setCursor(Qt::PointingHandCursor);
+    connect(tab->emptyBtn, &QPushButton::clicked, this, [tab] {
         if (tab->connectBtn && tab->connectBtn->isEnabled())
             tab->connectBtn->click();
     });
     emptyLay->addStretch(1);
     emptyLay->addWidget(emptyIcon);
-    emptyLay->addWidget(emptyTitle);
-    emptyLay->addWidget(emptyHint);
+    emptyLay->addWidget(tab->emptyTitle);
+    emptyLay->addWidget(tab->emptyHint);
     emptyLay->addSpacing(8);
-    emptyLay->addWidget(emptyBtn, 0, Qt::AlignCenter);
+    emptyLay->addWidget(tab->emptyBtn, 0, Qt::AlignCenter);
     emptyLay->addStretch(1);
     tab->contentStack->addWidget(emptyState);
     tab->contentStack->setCurrentIndex(1);   // unconnected on creation
@@ -1724,6 +1760,24 @@ MainWindow::RemoteTab* MainWindow::addRemoteTab() {
 
     // Wire this tab's widgets/models. Lambdas capture the stable `tab`
     // pointer so every signal targets the right tab, even a background one.
+    // The empty state doubles as an error card: a failed connect shows the
+    // reason and a one-click retry instead of a generic "not connected".
+    auto showEmptyFailure = [tab](const QString& msg) {
+        if (!tab->emptyTitle) return;
+        QString brief = msg;
+        if (brief.size() > 160) brief = brief.left(160) + QStringLiteral("…");
+        tab->emptyTitle->setText("连接失败");
+        tab->emptyHint->setText(brief);
+        tab->emptyHint->setStyleSheet(QString("color: %1;").arg(kDanger));
+        tab->emptyBtn->setText("重试连接");
+    };
+    auto resetEmptyState = [tab]() {
+        if (!tab->emptyTitle) return;
+        tab->emptyTitle->setText("尚未连接远端站点");
+        tab->emptyHint->setText("选择站点并建立会话后，文件会显示在这里");
+        tab->emptyHint->setStyleSheet(QString());
+        tab->emptyBtn->setText("连接站点");
+    };
     connect(tab->pathEdit, &QLineEdit::returnPressed, this, [this, tab] {
         if (!tab->model->isConnected()) return;
         const QString p = tab->pathEdit->text().trimmed();
@@ -1798,7 +1852,8 @@ MainWindow::RemoteTab* MainWindow::addRemoteTab() {
                 onRemoteContextMenu(*tab, pos);
             });
 
-    connect(tab->model, &RemoteFsModel::connected, this, [this, tab] {
+    connect(tab->model, &RemoteFsModel::connected, this,
+            [this, tab, resetEmptyState] {
         reconnectTimer_->stop();
         tab->connectBtn->setEnabled(false);
         tab->disconnectBtn->setEnabled(true);
@@ -1827,9 +1882,10 @@ MainWindow::RemoteTab* MainWindow::addRemoteTab() {
         syncWindowTitle();
         refreshStatusBar();
         appendLog(QString("已连接到 %1").arg(title));
+        resetEmptyState();
     });
     connect(tab->model, &RemoteFsModel::connectFailed, this,
-            [this, tab](const QString& msg) {
+            [this, tab, showEmptyFailure](const QString& msg) {
         tab->connectBtn->setEnabled(true);
         tab->disconnectBtn->setEnabled(false);
         tab->pathEdit->setReadOnly(true);
@@ -1839,6 +1895,7 @@ MainWindow::RemoteTab* MainWindow::addRemoteTab() {
         // Surface the message log so the user sees why it failed.
         if (transferDock_) { transferDock_->show(); transferDock_->raise(); }
         transferTabs_->setCurrentIndex(3);
+        showEmptyFailure(msg);
     });
     connect(tab->model, &RemoteFsModel::hostKeyUnknown, this,
             [this, tab](const QString& fp, const QString& host, quint16 port,
@@ -1867,7 +1924,8 @@ MainWindow::RemoteTab* MainWindow::addRemoteTab() {
         appendLog(QString("连接已断开：%1（自动重连中...）").arg(msg));
         reconnectTimer_->start(1500);
     });
-    connect(tab->model, &RemoteFsModel::disconnected, this, [this, tab] {
+    connect(tab->model, &RemoteFsModel::disconnected, this,
+            [this, tab, resetEmptyState] {
         tab->upBtn->setEnabled(false);
         tab->refreshBtn->setEnabled(false);
         tab->cmdBtn->setEnabled(false);
@@ -1875,6 +1933,7 @@ MainWindow::RemoteTab* MainWindow::addRemoteTab() {
         tab->pathEdit->setText("未连接");
         // Tear down any open terminal shell.
         if (tab->shell) { tab->shell->stop(); }
+        resetEmptyState();
     });
 
     // Keep the empty state in sync with the session; registered after the
@@ -1902,7 +1961,7 @@ MainWindow::RemoteTab* MainWindow::addRemoteTab() {
     closeBtn->setIconSize(QSize(16, 16));
     closeBtn->setAutoRaise(true);
     closeBtn->setCursor(Qt::PointingHandCursor);
-    closeBtn->setToolTip("关闭会话");
+    closeBtn->setToolTip("关闭会话 (Ctrl+W)");
     closeBtn->setObjectName("tabCloseBtn");
     connect(closeBtn, &QToolButton::clicked, this,
             [this, guard = QPointer<QWidget>(page)] {

@@ -168,6 +168,9 @@ private:
         // Interactive terminal (vertical split below the file list).
         QSplitter* termSplitter = nullptr;
         QStackedWidget* contentStack = nullptr;  // file list / empty state
+        QLabel* emptyTitle = nullptr;   // empty-state heading (also shows errors)
+        QLabel* emptyHint = nullptr;
+        QPushButton* emptyBtn = nullptr;
         TerminalWidget* terminal = nullptr;
         RemoteShell* shell = nullptr;
         bool termVisible = false;

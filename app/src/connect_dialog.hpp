@@ -37,6 +37,7 @@ public:
 
 protected:
     void showEvent(QShowEvent* event) override;   // native rounded corners
+    bool eventFilter(QObject* watched, QEvent* event) override;
 
 private slots:
     void onProtocolChanged(int index);
@@ -57,6 +58,10 @@ private slots:
 private:
     void buildUi();
     void rebuildSiteTree(const QString& filter = QString());
+    // Keyboard flow: Enter in the search box selects the first match, Enter
+    // on the tree (or a double-click) connects it.
+    void jumpToFirstMatch();
+    void connectCurrentSite();
     // Current year-month as YYYYMM (e.g. 202611, 202701).
     static QString currentYearMonth();
     // Clear the form for a brand-new site (optionally pre-assigning a group).
@@ -79,6 +84,7 @@ private:
     QLineEdit* filter_ = nullptr;
     QTreeWidget* tree_ = nullptr;
     QPushButton* deleteSiteBtn_ = nullptr;
+    QPushButton* connectBtn_ = nullptr;
     QComboBox* proto_ = nullptr;
     QLineEdit* name_ = nullptr;
     QLineEdit* host_ = nullptr;

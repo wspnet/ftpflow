@@ -17,6 +17,7 @@
 #include <QHeaderView>
 #include <QInputDialog>
 #include <QIntValidator>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
@@ -201,6 +202,7 @@ void ConnectDialog::buildUi() {
     filter_ = new QLineEdit(left);
     filter_->setPlaceholderText("搜索站点（按名称/主机过滤）...");
     filter_->setClearButtonEnabled(true);
+    filter_->setToolTip("输入关键字过滤；回车跳到第一个匹配站点，双击站点可直接连接");
 
     tree_ = new QTreeWidget(left);
     tree_->setHeaderHidden(true);
@@ -372,11 +374,13 @@ void ConnectDialog::buildUi() {
     noteRow->addWidget(smartFillBtn_, 0, Qt::AlignTop);
     form->addRow("备注:", noteRow);
 
-    auto* connectBtn = new QPushButton("连接", right);
-    connectBtn->setProperty("accent", true);
+    connectBtn_ = new QPushButton("连接", right);
+    connectBtn_->setProperty("accent", true);
     auto* okBtn = new QPushButton("确定", right);
     auto* cancelBtn = new QPushButton("取消", right);
-    connectBtn->setDefault(true);
+    // No QDialog default button: its Enter shortcut can fire while the focus
+    // moves between the search box and the site tree. Enter-to-connect is
+    // wired explicitly on the form fields below instead.
     errorLabel_ = new QLabel(right);
     errorLabel_->setStyleSheet("color: #f48771;");   // theme danger red
     // The label stays in the button row even when empty: its stretch
@@ -386,7 +390,7 @@ void ConnectDialog::buildUi() {
     auto* btns = new QHBoxLayout;
     btns->setContentsMargins(12, 8, 12, 12);
     btns->addWidget(errorLabel_, 1);
-    btns->addWidget(connectBtn);
+    btns->addWidget(connectBtn_);
     btns->addWidget(okBtn);
     btns->addWidget(cancelBtn);
     btns->setSpacing(14);   // space the three buttons apart
@@ -436,6 +440,27 @@ void ConnectDialog::buildUi() {
             &ConnectDialog::onFilterChanged);
     connect(tree_, &QTreeWidget::currentItemChanged, this,
             &ConnectDialog::onSiteChosen);
+    // Double-clicking a saved site connects right away (FileZilla habit),
+    // going through the same validation / save path as the 连接 button.
+    connect(tree_, &QTreeWidget::itemDoubleClicked, this,
+            [this](QTreeWidgetItem* item, int) {
+        if (!item || item->data(0, kIsGroupRole).toBool()) return;
+        onSiteChosen(item, nullptr);
+        connectCurrentSite();
+    });
+    // Enter in the search box should only jump to the first match: if the
+    // key reached QDialog it would also fire the default 连接 button.
+    filter_->installEventFilter(this);
+    tree_->installEventFilter(this);
+    // Enter in any form field submits the connection (same as the 连接
+    // button), while the search box / tree keep their own Enter handling.
+    for (QLineEdit* e : {name_, host_, port_, user_, password_, keyPath_,
+                         keyPassphrase_, startDir_, pushCmd_, sftpCmd_,
+                         group_}) {
+        connect(e, &QLineEdit::returnPressed, this, [this] {
+            if (connectBtn_ && connectBtn_->isEnabled()) connectBtn_->click();
+        });
+    }
     connect(tree_, &QTreeWidget::customContextMenuRequested, this,
             &ConnectDialog::onTreeContextMenu);
     // Commit an inline rename when the editor closes (Enter / focus change).
@@ -463,7 +488,7 @@ void ConnectDialog::buildUi() {
     connect(importBtn, &QPushButton::clicked, this,
             &ConnectDialog::onImportSites);
     // 连接: save the site, then connect.
-    connect(connectBtn, &QPushButton::clicked, this, [this] {
+    connect(connectBtn_, &QPushButton::clicked, this, [this] {
         if (!validateForm()) return;
         onSaveSite();
         // Remember this site so the next dialog re-selects it by default.
@@ -590,6 +615,52 @@ void ConnectDialog::rebuildSiteTree(const QString& filter) {
 
 void ConnectDialog::onFilterChanged(const QString& text) {
     rebuildSiteTree(text);
+}
+
+bool ConnectDialog::eventFilter(QObject* watched, QEvent* event) {
+    if (event->type() == QEvent::KeyPress) {
+        const auto* ke = static_cast<const QKeyEvent*>(event);
+        const bool enter = ke->key() == Qt::Key_Return ||
+                           ke->key() == Qt::Key_Enter;
+        if (enter && watched == filter_) {
+            jumpToFirstMatch();
+            return true;   // do not let QDialog fire the default 连接 button
+        }
+        if (enter && watched == tree_) {
+            connectCurrentSite();
+            return true;
+        }
+    }
+    return QDialog::eventFilter(watched, event);
+}
+
+void ConnectDialog::jumpToFirstMatch() {
+    QTreeWidgetItem* first = nullptr;
+    for (int i = 0; i < tree_->topLevelItemCount() && !first; ++i) {
+        QTreeWidgetItem* top = tree_->topLevelItem(i);
+        if (top->isHidden()) continue;
+        if (!top->data(0, kIsGroupRole).toBool()) { first = top; break; }
+        for (int j = 0; j < top->childCount(); ++j) {
+            QTreeWidgetItem* c = top->child(j);
+            if (!c->isHidden() && !c->data(0, kIsGroupRole).toBool()) {
+                first = c;
+                break;
+            }
+        }
+    }
+    if (!first) {
+        if (errorLabel_) errorLabel_->setText("没有匹配的站点");
+        return;
+    }
+    if (errorLabel_) errorLabel_->clear();
+    tree_->setCurrentItem(first);
+    tree_->setFocus();
+}
+
+void ConnectDialog::connectCurrentSite() {
+    QTreeWidgetItem* item = tree_->currentItem();
+    if (!item || item->data(0, kIsGroupRole).toBool()) return;
+    if (connectBtn_ && connectBtn_->isEnabled()) connectBtn_->click();
 }
 
 void ConnectDialog::onSiteChosen(QTreeWidgetItem* current,
