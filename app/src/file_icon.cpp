@@ -14,6 +14,9 @@
 
 #include <algorithm>
 #include <cctype>
+#include <initializer_list>
+#include <string>
+#include <unordered_map>
 
 namespace ftpflow {
 namespace {
@@ -35,6 +38,106 @@ const QColor kSheet("#3fa05a");          // excel: green
 const QColor kSlides("#e06a4f");         // powerpoint: orange-red
 const QColor kExe("#2ea8c0");            // executable: teal accent
 const QColor kGeneric("#8a8a8a");        // unknown: grey
+
+// ---- directory colour categories -------------------------------------------
+// Common Linux directories get their own folder tint, so a remote listing can
+// be scanned by colour (config vs. user data vs. logs vs. services). The
+// classic amber folder remains the default for anything unrecognised.
+// Matching is by directory name only: FTP/MLSD entries carry no full path.
+const char* folderCategory(const std::string& name) {
+    using Map = std::unordered_map<std::string, const char*>;
+    static const Map kMap = [] {
+        Map m;
+        auto put = [&m](const char* cat,
+                        std::initializer_list<const char*> names) {
+            for (const char* n : names) {
+                std::string key(n);
+                std::transform(key.begin(), key.end(), key.begin(),
+                               [](unsigned char c) { return std::tolower(c); });
+                m.emplace(std::move(key), cat);
+            }
+        };
+
+        // System configuration / init / package management -> blue.
+        put("system", {
+            "etc", "systemd", "system", "conf", "conf.d", "config",
+            "configs", "init.d", "rc.d", "rc0.d", "rc1.d", "rc2.d",
+            "rc3.d", "rc4.d", "rc5.d", "rc6.d", "rcS.d", "cron.d",
+            "cron.daily", "cron.hourly", "cron.monthly", "cron.weekly",
+            "crontabs", "pam.d", "security", "selinux", "ssh", "ssl",
+            "apt", "dpkg", "yum.repos.d", "sudoers.d", "profile.d",
+            "environment.d", "sysctl.d", "modules-load.d", "tmpfiles.d",
+            "modprobe.d", "ld.so.conf.d", "alternatives", "sysconfig",
+            "xinetd.d", "logrotate.d", "rsyslog.d", "network",
+            "NetworkManager", "firewalld", "ufw", "polkit-1", "dbus-1",
+            "udev", "skel", "X11", "xorg.conf.d", "default", "grub.d",
+            "certs", "pki", "ca-certificates",
+        });
+
+        // Home / user content / web roots -> green.
+        put("user", {
+            "home", "root", "Users", "users", "user", "workspace",
+            "workspaces", "projects", "project", "sites", "www",
+            "wwwroot", "public_html", "htdocs", "html", "data",
+            "backup", "backups", "uploads", "upload", "assets",
+            "static", "templates", "themes", "plugins", "desktop",
+            "documents", "pictures", "music", "videos", "public",
+            "downloads", "download", "repo", "repos", "git",
+        });
+
+        // Logs and variable data -> warm orange-red.
+        put("log", {
+            "var", "log", "logs", "journal", "audit", "spool", "cache",
+            "caches", "lock", "locks",
+        });
+
+        // Software, services and their config directories -> violet.
+        put("software", {
+            "nginx", "mysql", "mariadb", "mysql.conf.d", "my.cnf.d",
+            "postgresql", "pgsql", "redis", "mongodb", "mongo",
+            "memcached", "elasticsearch", "logstash", "kibana",
+            "kafka", "zookeeper", "rabbitmq", "activemq", "supervisor",
+            "supervisord", "docker", "kubernetes", "k8s", "containerd",
+            "php", "php-fpm", "php.d", "apache2", "httpd", "tomcat",
+            "jboss", "wildfly", "jetty", "node", "nodejs", "npm",
+            "python", "python3", "java", "jvm", "ruby", "golang",
+            "jenkins", "gitlab", "grafana", "prometheus", "consul",
+            "vault", "etcd", "haproxy", "varnish", "squid", "postfix",
+            "dovecot", "sendmail", "samba", "nfs", "vsftpd",
+            "pure-ftpd", "proftpd", "ftp", "openvpn", "wireguard",
+            "snmp", "nagios", "zabbix", "ansible", "puppet", "chef",
+            "salt", "terraform", "certbot", "letsencrypt", "openssl",
+            "vhost", "vhosts", "sites-available", "sites-enabled",
+            "mods-available", "mods-enabled", "apps", "app",
+            "software", "packages", "web",
+        });
+
+        // Pseudo / runtime / low-level system directories -> blue-grey.
+        put("runtime", {
+            "proc", "sys", "dev", "run", "tmp", "mnt", "media", "boot",
+            "bin", "sbin", "usr", "opt", "srv", "afs", "snap",
+            "lost+found", "firmware", "kernel", "modules", "include",
+            "libexec", "share", "local", "src", "lib", "lib64", "lib32",
+        });
+        return m;
+    }();
+
+    std::string lower = name;
+    std::transform(lower.begin(), lower.end(), lower.begin(),
+                   [](unsigned char c) { return std::tolower(c); });
+    auto it = kMap.find(lower);
+    return it == kMap.end() ? "default" : it->second;
+}
+
+QColor folderFill(const char* cat) {
+    const std::string c(cat);
+    if (c == "system") return QColor("#5b8fe0");
+    if (c == "user") return QColor("#4faf7d");
+    if (c == "log") return QColor("#e0764f");
+    if (c == "software") return QColor("#a06bd8");
+    if (c == "runtime") return QColor("#8fa2b8");
+    return kDirFill;
+}
 
 // ---- tiny helpers ----------------------------------------------------------
 
@@ -138,18 +241,21 @@ QString glyphForKey(const char* cat, const std::string& ext) {
 
 // ---- painters ---------------------------------------------------------------
 
-QPixmap paintFolderIcon() {
+QPixmap paintFolderIcon(const QColor& fill) {
     QPixmap pm(kIconSize, kIconSize);
     pm.fill(Qt::transparent);
     QPainter p(&pm);
     p.setRenderHint(QPainter::Antialiasing, true);
 
+    // Keep the classic amber pair exactly as before; other tints derive
+    // their darker back flap from the fill so the shape never changes.
+    const QColor fold = (fill == kDirFill) ? kDirFold : fill.darker(125);
     // Folder tab (back flap).
     p.setPen(Qt::NoPen);
-    p.setBrush(kDirFold);
+    p.setBrush(fold);
     p.drawRoundedRect(QRectF(1.0, 3.0, 6.0, 3.0), 1.0, 1.0);
     // Folder body.
-    p.setBrush(kDirFill);
+    p.setBrush(fill);
     p.drawRoundedRect(QRectF(1.0, 5.0, 14.0, 9.0), 1.5, 1.5);
 
     return pm;
@@ -246,27 +352,36 @@ QIcon shortcutIcon(const QIcon& base, const QString& key) {
 
 }  // namespace
 
-QIcon folderIcon() {
-    const QString key = QStringLiteral("__folder__");
+QIcon folderIconFor(const char* cat) {
+    const QString key = QStringLiteral("__folder__:") +
+                        QString::fromLatin1(cat);
     {
         QMutexLocker lock(&g_mutex);
         auto it = g_cache.find(key);
         if (it != g_cache.end()) return it.value();
     }
-    QIcon icon(paintFolderIcon());
+    QIcon icon(paintFolderIcon(folderFill(cat)));
     QMutexLocker lock(&g_mutex);
     g_cache.insert(key, icon);
     return icon;
 }
 
+QIcon folderIcon() {
+    return folderIconFor("default");
+}
+
 QIcon fileIcon(const Entry& entry) {
-    if (entry.type == EntryType::Directory) return folderIcon();
+    if (entry.type == EntryType::Directory)
+        return folderIconFor(folderCategory(entry.name));
     if (entry.type == EntryType::Symlink) {
         // A link to a file keeps the file's own icon; a folder link (or an
-        // unresolved FTP link such as /bin -> usr/bin) keeps the folder.
-        if (isFolderLike(entry))
-            return shortcutIcon(folderIcon(),
-                                QStringLiteral("__folder_link__"));
+        // unresolved FTP link such as /bin -> usr/bin) keeps the folder tint.
+        if (isFolderLike(entry)) {
+            const char* cat = folderCategory(entry.name);
+            return shortcutIcon(folderIconFor(cat),
+                                QStringLiteral("__folder_link__:") +
+                                    QString::fromLatin1(cat));
+        }
         const std::string ext = lowerExt(entry.name);
         const char* cat = categoryForKey(ext);
         return shortcutIcon(iconFor(cat, ext),
@@ -288,6 +403,13 @@ void prewarmFileIcons() {
         const char* cat = categoryForKey(ext);
         (void)iconFor(cat, ext);
     }
+    // Paint every folder tint up front too: a remote / listing shows several
+    // of them on the very first screen.
+    static const char* folderCats[] = {
+        "default", "system", "user", "log", "software", "runtime", nullptr,
+    };
+    for (int i = 0; folderCats[i]; ++i)
+        (void)folderIconFor(folderCats[i]);
 }
 
 }  // namespace ftpflow

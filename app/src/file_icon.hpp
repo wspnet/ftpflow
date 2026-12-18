@@ -11,8 +11,9 @@
 
 namespace ftpflow {
 
-// Returns the cached icon for `entry` (directory vs. file, and for files the
-// extension). Thread-safe for reads; first paint is lazy.
+// Returns the cached icon for `entry`: directories are tinted by name (common
+// Linux system / user / log / service dirs each get their own folder colour),
+// files by extension. Thread-safe for reads; first paint is lazy.
 QIcon fileIcon(const Entry& entry);
 
 // Explicit icon for a directory (used when only a name/type is known).
