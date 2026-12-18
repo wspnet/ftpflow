@@ -276,6 +276,16 @@ QFrame#vline {
     max-width: 1px;
     min-width: 1px;
 }
+/* The connect dialog's site list pane: one hairline frame, no inner rules. */
+QFrame#sitePane {
+    background-color: @bg@;
+    border: 1px solid @border@;
+    border-radius: 10px;
+}
+QFrame#sitePane QTreeWidget {
+    border: none;
+    border-radius: 0;
+}
 
 /* ---- Tables (inside cards: borderless, airy rows) ---------------------- */
 QTableView, QTreeView, QListView, QListWidget {

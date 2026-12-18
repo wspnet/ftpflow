@@ -195,9 +195,14 @@ void ConnectDialog::buildUi() {
     setMinimumHeight(720);
 
     // ---- left column: searchable site tree (XTerminal-style grouping) ----
-    auto* left = new QWidget(this);
+    // A framed pane keeps the site list off the dialog's left edge. The
+    // border is deliberately hairline-thin so it reads as a group, not a rule.
+    auto* left = new QFrame(this);
+    left->setObjectName("sitePane");
+    left->setFrameShape(QFrame::NoFrame);
     auto* leftLay = new QVBoxLayout(left);
-    leftLay->setContentsMargins(0, 0, 0, 0);
+    leftLay->setContentsMargins(10, 10, 10, 10);
+    leftLay->setSpacing(8);
 
     filter_ = new QLineEdit(left);
     filter_->setPlaceholderText("搜索站点（按名称/主机过滤）...");
@@ -421,7 +426,7 @@ void ConnectDialog::buildUi() {
     splitter->setStretchFactor(0, 2);
     splitter->setStretchFactor(1, 3);
     splitter->setSizes({260, 500});
-    splitter->setContentsMargins(0, 8, 0, 0);
+    splitter->setContentsMargins(12, 10, 12, 0);
 
     // Custom title bar sits above the split layout (matches the main window).
     auto* titleBar = new DialogTitleBar(this);
