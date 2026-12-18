@@ -77,9 +77,9 @@ int main(int argc, char** argv) {
     }
 #endif
 
-    // A consistent, XTerminal-inspired dark theme across all platforms.
+    // A consistent card-based light theme across all platforms.
     QApplication::setStyle(QStyleFactory::create("Fusion"));
-    ftpflow::applyDarkTheme(app);
+    ftpflow::applyAppTheme(app);
     ftpflow::prewarmFileIcons();
 
     ftpflow::MainWindow win(nullptr, anotherInstanceRunning);

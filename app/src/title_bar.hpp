@@ -23,6 +23,9 @@ public:
     // that contains this bar). Set once after construction.
     void attachWindow(QWidget* window);
     void setTitle(const QString& title);
+    // Small connection-state chip shown next to the title (concept's
+    // "已连接 · prod / wwwroot" badge). Pure display, no logic attached.
+    void setStatusBadge(const QString& text);
 
     static int preferredHeight() { return 36; }
 
@@ -44,6 +47,7 @@ private:
     bool dragging_ = false;       // moved past the threshold -> real drag
 
     QLabel* title_ = nullptr;
+    QLabel* badge_ = nullptr;
     QToolButton* minBtn_ = nullptr;
     QToolButton* maxBtn_ = nullptr;
     QToolButton* closeBtn_ = nullptr;

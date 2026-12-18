@@ -904,11 +904,13 @@ bool MainWindow::nativeEvent(const QByteArray& eventType, void* message,
 void MainWindow::buildUi() {
     // --- local pane (left) --------------------------------------------------
     auto* leftPane = new QWidget(this);
+    leftPane->setObjectName("paneCard");
     auto* leftLay = new QVBoxLayout(leftPane);
     leftLay->setContentsMargins(8, 8, 8, 8);
     leftLay->setSpacing(6);
     auto* leftTitle = new QLabel("本地", leftPane);
     leftTitle->setObjectName("paneTitle");
+    leftTitle->setVisible(false);   // breadcrumb in the address bar carries context
 
     // Local path bar lives inside the local pane (not a global top bar):
     // path input + browse + up, matching the remote pane's own address bar.
@@ -998,11 +1000,13 @@ void MainWindow::buildUi() {
 
     // --- remote pane (right): tabbed, one session per tab ------------------
     auto* rightPane = new QWidget(this);
+    rightPane->setObjectName("paneCard");
     auto* rightLay = new QVBoxLayout(rightPane);
     rightLay->setContentsMargins(8, 8, 8, 8);
     rightLay->setSpacing(6);
     auto* rightTitle = new QLabel("远端", rightPane);
     rightTitle->setObjectName("paneTitle");
+    rightTitle->setVisible(false);
     remoteTabs_ = new QTabWidget(rightPane);
     remoteTabs_->setDocumentMode(true);
     // Custom close buttons are added per session tab (a thin "x" glyph via
@@ -1301,7 +1305,7 @@ void MainWindow::buildUi() {
             &MainWindow::toggleTransferDock);
     topLay->addWidget(transferBtn);
     topLay->addStretch(1);
-    auto* toolbarHint = new QLabel("文件传输工作台", this);
+    auto* toolbarHint = new QLabel("站点 · 会话 · 传输", this);
     toolbarHint->setObjectName("dockHint");
     topLay->addWidget(toolbarHint);
 
@@ -1386,7 +1390,19 @@ void MainWindow::syncWindowTitle() {
     if (title.isEmpty()) title = QString("%1 - 文件传输工作台").arg(app);
 
     setWindowTitle(title);
-    if (titleBar_) titleBar_->setTitle(title);
+    if (titleBar_) {
+        titleBar_->setTitle(title);
+        // Connection chip next to the brand, mirroring the approved concept.
+        RemoteFsModel* rm = currentRemote();
+        if (rm && rm->isConnected()) {
+            const QString path = QString::fromStdString(rm->currentPath());
+            titleBar_->setStatusBadge(path.isEmpty()
+                                          ? QStringLiteral("● 已连接")
+                                          : QStringLiteral("● 已连接 · %1").arg(path));
+        } else {
+            titleBar_->setStatusBadge(QStringLiteral("○ 未连接"));
+        }
+    }
 }
 
 MainWindow::RemoteTab* MainWindow::addRemoteTab() {
@@ -1422,7 +1438,7 @@ MainWindow::RemoteTab* MainWindow::addRemoteTab() {
     // Connect stays the single accent-colored action in the address bar.
     tab->connectBtn = new QPushButton(remoteBar);
     tab->connectBtn->setObjectName("primaryBtn");
-    tab->connectBtn->setIcon(uiIcon(UiIcon::Connect, QColor("#0d1418")));
+    tab->connectBtn->setIcon(uiIcon(UiIcon::Connect, QColor(kBlue)));
     tab->connectBtn->setIconSize(glyphSize);
     tab->connectBtn->setToolTip("连接...");
     tab->connectBtn->setCursor(Qt::PointingHandCursor);
@@ -2446,9 +2462,9 @@ void MainWindow::setDuScanActive(RemoteFsModel* model, bool active) {
         stopDuBtn_->setStyleSheet(
             QString("QPushButton#stopDuBtn { color: %1; font-weight: 600; "
                     "border: none; background: transparent; padding: 0px 8px; }"
-                    "QPushButton#stopDuBtn:hover { color: #ffb4a8; }"
-                    "QPushButton#stopDuBtn:disabled { color: #8a7370; }")
-                .arg(QString::fromUtf8(kDanger)));
+                    "QPushButton#stopDuBtn:hover { color: #1a63d8; }"
+                    "QPushButton#stopDuBtn:disabled { color: #aeb7c2; }")
+                .arg(QString::fromUtf8(kBlue)));
         stopDuBtn_->setToolTip(
             "立即停止正在进行的目录大小统计（也可用紧急停止 Ctrl+Shift+X）");
         if (statusBar()->minimumHeight() < 24)
@@ -4938,19 +4954,15 @@ void MainWindow::refreshStatusBar() {
     const QString where = rel.empty()
         ? QString("(root)")
         : QString::fromStdString(rel);
-    const auto st = protocolEngineStatus();
     RemoteFsModel* rm = currentRemote();
     QString remote = (rm && rm->isConnected())
         ? QString::fromStdString(rm->currentPath())
         : QString("-");
-    statusLabel_->setText(QString("%1 | %2 行 | 远端: %3 | engines: ftp=%4 "
-                                  "ssh=%5 zstd=%6 exec=%7")
+    // User-facing status only; engine diagnostics live in the message log.
+    statusLabel_->setText(QString("%1 | %2 行 | 远端: %3")
                               .arg(where)
                               .arg(model_->rowCount({}))
-                              .arg(remote)
-                              .arg(st.ftpAvailable).arg(st.sshAvailable)
-                              .arg(st.zstdAvailable)
-                              .arg(st.execChannelCompression));
+                              .arg(remote));
 }
 
 }  // namespace ftpflow

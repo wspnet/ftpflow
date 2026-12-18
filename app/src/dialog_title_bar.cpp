@@ -102,18 +102,18 @@ void DialogTitleBar::mouseReleaseEvent(QMouseEvent* event) {
 void DialogTitleBar::paintEvent(QPaintEvent*) {
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing, true);
-    // Slim dark strip with a hairline bottom border (matches TitleBar).
-    p.fillRect(rect(), QColor(kPanel));
+    // Light strip with a hairline bottom border (matches TitleBar).
+    p.fillRect(rect(), QColor(kBg));
     p.setPen(QColor(kBorder));
     p.drawLine(0, height() - 1, width(), height() - 1);
 
-    // Same rounded accent tile with two transfer arrows as TitleBar.
+    // Same solid green rounded tile with white transfer arrows as TitleBar.
     const qreal cy = height() / 2.0;
     const qreal x = 12.0;
     p.setPen(Qt::NoPen);
     p.setBrush(QColor(kAccent));
     p.drawRoundedRect(QRectF(x, cy - 9, 18, 18), 5, 5);
-    QPen arrow(QColor("#0d1418"), 1.8, Qt::SolidLine, Qt::RoundCap,
+    QPen arrow(QColor("#ffffff"), 1.8, Qt::SolidLine, Qt::RoundCap,
                Qt::RoundJoin);
     p.setPen(arrow);
     p.drawLine(QPointF(x + 4, cy - 3), QPointF(x + 14, cy - 3));

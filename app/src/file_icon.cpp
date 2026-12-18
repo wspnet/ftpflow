@@ -20,9 +20,7 @@ namespace {
 
 constexpr int kIconSize = 16;
 
-// ---- palette (matches the XTerminal dark theme accents) --------------------
-const QColor kDirFill("#e0a93e");        // folder: amber
-const QColor kDirFold("#b8862b");        // folder: darker front face
+// ---- palette (soft category strokes on the light concept icons) ------------
 const QColor kImg("#5abf8a");            // images: green
 const QColor kVideo("#a06bd8");          // video: violet
 const QColor kAudio("#4fc1d9");          // audio: teal
@@ -114,28 +112,6 @@ QColor colorForKey(const char* cat) {
     return kGeneric;
 }
 
-// A short 1-3 char glyph shown inside the file icon (extension-derived).
-QString glyphForKey(const char* cat, const std::string& ext) {
-    const std::string c(cat);
-    if (c == "image") return "IMG";
-    if (c == "video") return "VID";
-    if (c == "audio") return "AUD";
-    if (c == "archive") return "ZIP";
-    if (c == "code") return "{}";
-    if (c == "pdf") return "PDF";
-    if (c == "doc") return "DOC";
-    if (c == "sheet") return "XLS";
-    if (c == "slides") return "PPT";
-    if (c == "exe") return "EXE";
-    if (c == "text") return "TXT";
-    // Generic: use the uppercased extension if short enough.
-    if (!ext.empty() && ext.size() <= 4) {
-        QString g = QString::fromStdString(ext).toUpper();
-        return g;
-    }
-    return "?";
-}
-
 // ---- painters ---------------------------------------------------------------
 
 QPixmap paintFolderIcon() {
@@ -144,56 +120,34 @@ QPixmap paintFolderIcon() {
     QPainter p(&pm);
     p.setRenderHint(QPainter::Antialiasing, true);
 
-    // Folder tab (back flap).
+    // Concept style: a solid green rounded tile, no folder-tab detail.
     p.setPen(Qt::NoPen);
-    p.setBrush(kDirFold);
-    p.drawRoundedRect(QRectF(1.0, 3.0, 6.0, 3.0), 1.0, 1.0);
-    // Folder body.
-    p.setBrush(kDirFill);
-    p.drawRoundedRect(QRectF(1.0, 5.0, 14.0, 9.0), 1.5, 1.5);
-
+    p.setBrush(QColor("#00a870"));
+    p.drawRoundedRect(QRectF(2.0, 2.0, 12.0, 12.0), 3.0, 3.0);
     return pm;
 }
 
 QPixmap paintFileIcon(const char* cat, const std::string& ext) {
+    (void)ext;   // ext only keys the cache; the glyph is category-based now
     const QColor color = colorForKey(cat);
-    const QString glyph = glyphForKey(cat, ext);
 
     QPixmap pm(kIconSize, kIconSize);
     pm.fill(Qt::transparent);
     QPainter p(&pm);
     p.setRenderHint(QPainter::Antialiasing, true);
 
-    // Document sheet with a folded corner.
-    QPainterPath sheet;
-    sheet.moveTo(2.0, 1.0);
-    sheet.lineTo(11.0, 1.0);
-    sheet.lineTo(14.0, 4.0);
-    sheet.lineTo(14.0, 15.0);
-    sheet.lineTo(2.0, 15.0);
-    sheet.closeSubpath();
+    // Concept style: an outlined rounded document tile with two faint text
+    // rules and one short category-colored stroke (keeps type information
+    // without the old loud multi-color filled sheets).
+    p.setPen(QPen(QColor("#c9d3de"), 1.2));
+    p.setBrush(QColor("#ffffff"));
+    p.drawRoundedRect(QRectF(2.0, 1.5, 12.0, 13.0), 2.2, 2.2);
     p.setPen(Qt::NoPen);
+    p.setBrush(QColor("#dfe6ee"));
+    p.drawRoundedRect(QRectF(4.5, 5.0, 7.0, 1.4), 0.7, 0.7);
+    p.drawRoundedRect(QRectF(4.5, 7.7, 5.0, 1.4), 0.7, 0.7);
     p.setBrush(color);
-    p.drawPath(sheet);
-
-    // Folded corner (slightly darker).
-    QColor dark = color.darker(125);
-    QPainterPath fold;
-    fold.moveTo(11.0, 1.0);
-    fold.lineTo(14.0, 4.0);
-    fold.lineTo(11.0, 4.0);
-    fold.closeSubpath();
-    p.setBrush(dark);
-    p.drawPath(fold);
-
-    // Glyph.
-    QFont f = p.font();
-    f.setPixelSize(7);
-    f.setBold(true);
-    p.setFont(f);
-    p.setPen(QColor("#141414"));
-    p.drawText(QRectF(2.0, 5.0, 12.0, 10.0), Qt::AlignCenter, glyph);
-
+    p.drawRoundedRect(QRectF(4.5, 10.5, 6.0, 1.8), 0.9, 0.9);
     return pm;
 }
 

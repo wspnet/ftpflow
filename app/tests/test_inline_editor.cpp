@@ -25,7 +25,7 @@ void check(bool ok, const char* what) {
 
 int main(int argc, char** argv) {
     QApplication app(argc, argv);
-    ftpflow::applyDarkTheme(app);
+    ftpflow::applyAppTheme(app);
 
     QTableView view;
     view.resize(460, 200);

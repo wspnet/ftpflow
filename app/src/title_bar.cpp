@@ -66,6 +66,11 @@ TitleBar::TitleBar(QWidget* parent) : QWidget(parent) {
     title_ = new QLabel(this);
     title_->setObjectName("titleBarText");
     lay->addWidget(title_);
+    lay->addSpacing(10);
+    badge_ = new QLabel(this);
+    badge_->setObjectName("statusBadge");
+    badge_->setText("○ 未连接");
+    lay->addWidget(badge_);
     lay->addStretch(1);
 
     // Window controls (right).
@@ -110,6 +115,10 @@ void TitleBar::attachWindow(QWidget* window) {
 
 void TitleBar::setTitle(const QString& title) {
     title_->setText(title);
+}
+
+void TitleBar::setStatusBadge(const QString& text) {
+    if (badge_) badge_->setText(text);
 }
 
 void TitleBar::syncMaximizeIcon() {
@@ -198,18 +207,18 @@ void TitleBar::mouseDoubleClickEvent(QMouseEvent* event) {
 void TitleBar::paintEvent(QPaintEvent*) {
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing, true);
-    // Slim dark strip with a hairline bottom border.
-    p.fillRect(rect(), QColor(kPanel));
+    // Light strip with a hairline bottom border.
+    p.fillRect(rect(), QColor(kBg));
     p.setPen(QColor(kBorder));
     p.drawLine(0, height() - 1, width(), height() - 1);
 
-    // App mark: a rounded accent tile with two opposing transfer arrows.
+    // App mark: a solid green rounded tile with two white transfer arrows.
     const qreal cy = height() / 2.0;
     const qreal x = 12.0;
     p.setPen(Qt::NoPen);
     p.setBrush(QColor(kAccent));
     p.drawRoundedRect(QRectF(x, cy - 9, 18, 18), 5, 5);
-    QPen arrow(QColor("#0d1418"), 1.8, Qt::SolidLine, Qt::RoundCap,
+    QPen arrow(QColor("#ffffff"), 1.8, Qt::SolidLine, Qt::RoundCap,
                Qt::RoundJoin);
     p.setPen(arrow);
     p.drawLine(QPointF(x + 4, cy - 3), QPointF(x + 14, cy - 3));
