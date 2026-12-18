@@ -18,6 +18,7 @@
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFrame>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QInputDialog>
@@ -75,10 +76,12 @@
 #include "session_unlock_dialog.hpp"
 #include "connect_dialog.hpp"
 #include "entry_sort.hpp"
+#include "icon_factory.hpp"
 #include "name_edit_delegate.hpp"
 #include "remote_shell.hpp"
 #include "terminal_widget.hpp"
 #include "title_bar.hpp"
+#include "theme.hpp"
 #include "ui_util.hpp"
 #include "ftpflow/known_hosts.hpp"
 #include "ftpflow/protocol_status.hpp"
@@ -419,7 +422,8 @@ public:
         QFont mf = metaLabel_->font();
         mf.setPointSizeF(mf.pointSizeF() * 0.9);
         metaLabel_->setFont(mf);
-        metaLabel_->setStyleSheet("color: #9d9d9d;");
+        metaLabel_->setStyleSheet(
+            QString("color: %1;").arg(QString::fromUtf8(kMuted)));
         metaLabel_->setWordWrap(true);
         metaLabel_->setTextInteractionFlags(Qt::TextSelectableByMouse);
         bar_ = new QProgressBar(this);
@@ -909,12 +913,27 @@ void MainWindow::buildUi() {
     // Local path bar lives inside the local pane (not a global top bar):
     // path input + browse + up, matching the remote pane's own address bar.
     auto* localBar = new QWidget(leftPane);
+    localBar->setObjectName("addressBar");
     auto* localBarLay = new QHBoxLayout(localBar);
-    localBarLay->setContentsMargins(6, 4, 6, 4);
+    localBarLay->setContentsMargins(4, 3, 4, 3);
+    localBarLay->setSpacing(2);
     pathEdit_ = new QLineEdit(localBar);
+    pathEdit_->setObjectName("pathEdit");
     pathEdit_->setPlaceholderText("本地目录（输入路径回车，或点浏览）");
-    auto* browseBtn = new QPushButton("浏览...", localBar);
-    auto* upBtn = new QPushButton("向上", localBar);
+    const QColor iconColor = palette().color(QPalette::Text);
+    const QSize iconSize(18, 18);
+    auto makeNavBtn = [&](UiIcon glyph, const QString& tip) {
+        auto* b = new QPushButton(localBar);
+        b->setObjectName("iconBtn");
+        b->setIcon(uiIcon(glyph, iconColor));
+        b->setIconSize(iconSize);
+        b->setToolTip(tip);
+        b->setCursor(Qt::PointingHandCursor);
+        b->setFocusPolicy(Qt::NoFocus);
+        return b;
+    };
+    auto* browseBtn = makeNavBtn(UiIcon::Browse, "选择本地目录");
+    auto* upBtn = makeNavBtn(UiIcon::Up, "返回上一级");
     localBarLay->addWidget(pathEdit_, 1);
     localBarLay->addWidget(browseBtn);
     localBarLay->addWidget(upBtn);
@@ -930,7 +949,7 @@ void MainWindow::buildUi() {
     left_ = new QTableView(leftPane);
     left_->setModel(proxy_);
     left_->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
-    left_->verticalHeader()->setDefaultSectionSize(22);
+    left_->verticalHeader()->setDefaultSectionSize(26);
     left_->setShowGrid(false);
     left_->setAlternatingRowColors(true);
     left_->setSelectionBehavior(QAbstractItemView::SelectRows);
@@ -1056,34 +1075,38 @@ void MainWindow::buildUi() {
     lf.setFamily("Consolas");
     lf.setPointSizeF(lf.pointSizeF() * 0.95);
     logView_->setFont(lf);
-    logView_->setStyleSheet("color: #d4d4d4;");
+    logView_->setStyleSheet(
+        QString("color: %1;").arg(QString::fromUtf8(kText)));
     transferTabs_->addTab(logView_, "消息日志");
     dockLay->addWidget(transferTabs_, 1);
 
     auto* dockBar = new QWidget(dockBody);
+    dockBar->setObjectName("dockBar");
     auto* dockBarLay = new QHBoxLayout(dockBar);
-    dockBarLay->setContentsMargins(0, 2, 0, 0);
+    dockBarLay->setContentsMargins(6, 4, 6, 4);
     dockBarLay->setSpacing(4);
 
     // FileZilla-style: the leading "process queue" toggle owns the whole
     // queue. Checked = paused, unchecked = processing. It drives pauseAll/
     // resumeAll on the queue rather than a per-job flag.
     pauseBtn_ = new QPushButton("处理队列", dockBar);
+    pauseBtn_->setObjectName("segBtn");
     pauseBtn_->setCheckable(true);
     pauseBtn_->setChecked(false);
     pauseBtn_->setToolTip(
         "开始/暂停整个传输队列（FileZilla 处理队列）。\n"
         "暂停时所有排队和传输中的文件都会停在当前进度。");
     cancelBtn_ = new QPushButton("取消", dockBar);
+    cancelBtn_->setObjectName("segBtn");
     cancelBtn_->setToolTip("取消选中的传输任务");
     clearDoneBtn_ = new QPushButton("移除", dockBar);
+    clearDoneBtn_->setObjectName("segBtn");
     clearDoneBtn_->setToolTip("移除已完成的传输记录");
     clearAllBtn_ = new QPushButton("清空全部", dockBar);
+    clearAllBtn_->setObjectName("segBtn");
     clearAllBtn_->setToolTip("取消并清空整个传输队列");
     emergencyBtn_ = new QPushButton("紧急停止", dockBar);
     emergencyBtn_->setObjectName("emergencyStopBtn");
-    emergencyBtn_->setStyleSheet(
-        "QPushButton#emergencyStopBtn { color: #ff8a80; font-weight: bold; }");
     emergencyBtn_->setToolTip(
         "立即停止所有正在传输和排队的文件，并清空恢复记录。\n"
         "快捷键 Ctrl+Shift+X（队列面板隐藏时也有效）。");
@@ -1093,14 +1116,22 @@ void MainWindow::buildUi() {
     dockBarLay->addWidget(clearAllBtn_);
     dockBarLay->addWidget(emergencyBtn_);
     dockBarLay->addStretch(1);
+    auto* sep = new QFrame(dockBar);
+    sep->setObjectName("vline");
+    sep->setFrameShape(QFrame::VLine);
+    sep->setFixedHeight(18);
+    dockBarLay->addWidget(sep);
     // Visible scheduling rule: the queue list is not a raw event log.
-    auto* orderLabel = new QLabel("排序: 优先级", dockBar);
+    auto* orderLabel = new QLabel("优先级", dockBar);
+    orderLabel->setObjectName("dockHint");
     orderLabel->setToolTip(
         "等待任务按最高 → 高 → 中 → 低执行；同级按加入顺序。\n"
         "右键等待中的任务可修改优先级，正在传输的任务固定在顶部。");
     dockBarLay->addWidget(orderLabel);
     // Concurrent worker count (live: applies to the queue immediately).
-    dockBarLay->addWidget(new QLabel("并发:", dockBar));
+    auto* workersLabel = new QLabel("并发", dockBar);
+    workersLabel->setObjectName("dockHint");
+    dockBarLay->addWidget(workersLabel);
     workersSpin_ = new QSpinBox(dockBar);
     workersSpin_->setRange(1, 64);
     workersSpin_->setValue(3);   // default; ctor applies the persisted value
@@ -1110,7 +1141,9 @@ void MainWindow::buildUi() {
         "「传输了部分文件」失败。调小会让多余 worker 跑完当前文件后退出。");
     dockBarLay->addWidget(workersSpin_);
     // Same-name destination policy. Applied to newly enqueued transfers.
-    dockBarLay->addWidget(new QLabel("同名文件:", dockBar));
+    auto* conflictLabel = new QLabel("同名", dockBar);
+    conflictLabel->setObjectName("dockHint");
+    dockBarLay->addWidget(conflictLabel);
     conflictCombo_ = new QComboBox(dockBar);
     conflictCombo_->addItem("智能（不同才覆盖）", (int)ConflictPolicy::Smart);
     conflictCombo_->addItem("覆盖", (int)ConflictPolicy::Overwrite);
@@ -1126,7 +1159,9 @@ void MainWindow::buildUi() {
         "· 跳过：始终跳过已存在的同名文件");
     dockBarLay->addWidget(conflictCombo_);
     // Global transfer speed limit (FileZilla "速度限制"). 0 = unlimited.
-    dockBarLay->addWidget(new QLabel("限速:", dockBar));
+    auto* rateLabel = new QLabel("限速", dockBar);
+    rateLabel->setObjectName("dockHint");
+    dockBarLay->addWidget(rateLabel);
     rateLimitCombo_ = new QComboBox(dockBar);
     rateLimitCombo_->addItem("不限速", 0ULL);
     rateLimitCombo_->addItem("100 KB/s", 100ULL * 1024);
@@ -1230,6 +1265,16 @@ void MainWindow::buildUi() {
     shellLay->addWidget(central, 1);
     setCentralWidget(shell);
 
+    // Slim action bar under the window chrome: account + queue entry live
+    // here instead of crowding the status bar. Inserted after the fact so the
+    // rest of buildUi keeps its original construction order.
+    auto* topToolbar = new QWidget(this);
+    topToolbar->setObjectName("topToolbar");
+    auto* topLay = new QHBoxLayout(topToolbar);
+    topLay->setContentsMargins(10, 4, 10, 4);
+    topLay->setSpacing(4);
+    shellLay->insertWidget(1, topToolbar);
+
     // Membership / account entry pinned to the bottom-left corner
     // (WorkBuddy-style): an avatar + label button that pops a menu.
     accountBtn_ = new QToolButton(this);
@@ -1239,19 +1284,26 @@ void MainWindow::buildUi() {
     accountBtn_->setCursor(Qt::PointingHandCursor);
     connect(accountBtn_, &QToolButton::clicked, this,
             &MainWindow::onAccountMenu);
-    statusBar()->addWidget(accountBtn_, 0);
+    topLay->addWidget(accountBtn_);
 
     // Transfer queue toggle: lets the user re-open the dock after it was
     // auto-hidden or closed, without starting a new transfer.
     auto* transferBtn = new QToolButton(this);
     transferBtn->setObjectName("accountBtn");
-    transferBtn->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    transferBtn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    transferBtn->setIcon(uiIcon(UiIcon::Queue,
+                                palette().color(QPalette::Text)));
+    transferBtn->setIconSize(QSize(16, 16));
     transferBtn->setText("传输队列");
     transferBtn->setCursor(Qt::PointingHandCursor);
     transferBtn->setToolTip("显示/隐藏传输队列 (Ctrl+J)");
     connect(transferBtn, &QToolButton::clicked, this,
             &MainWindow::toggleTransferDock);
-    statusBar()->addWidget(transferBtn, 0);
+    topLay->addWidget(transferBtn);
+    topLay->addStretch(1);
+    auto* toolbarHint = new QLabel("文件传输工作台", this);
+    toolbarHint->setObjectName("dockHint");
+    topLay->addWidget(toolbarHint);
 
     // Ctrl+J toggles the transfer queue as well.
     auto* transferShortcut = new QShortcut(QKeySequence("Ctrl+J"), this);
@@ -1280,12 +1332,10 @@ void MainWindow::buildUi() {
     queueProgress_->setVisible(false);
     statusBar()->addPermanentWidget(queueProgress_);
 
-    const auto st = protocolEngineStatus();
-    statusLabel_->setText(QString("engines: ftp=%1 ssh=%2 zstd=%3 "
-                                  "exec-compression=%4")
-                              .arg(st.ftpAvailable).arg(st.sshAvailable)
-                              .arg(st.zstdAvailable)
-                              .arg(st.execChannelCompression));
+    // Startup placeholder; refreshStatusBar() takes over on the first
+    // directory change. Engine diagnostics belong in the message log, not
+    // in the user-facing status bar.
+    statusLabel_->setText("就绪");
 
     // Restore the last browsed local directory; fall back to the home dir.
     QSettings settings;
@@ -1348,19 +1398,44 @@ MainWindow::RemoteTab* MainWindow::addRemoteTab() {
 
     // Address bar + nav/connect buttons.
     auto* remoteBar = new QWidget(page);
+    remoteBar->setObjectName("addressBar");
     auto* remoteBarLay = new QHBoxLayout(remoteBar);
-    remoteBarLay->setContentsMargins(2, 0, 2, 0);
+    remoteBarLay->setContentsMargins(4, 3, 4, 3);
+    remoteBarLay->setSpacing(2);
     tab->pathEdit = new QLineEdit(remoteBar);
-    tab->pathEdit->setPlaceholderText("未连接（点“连接...”打开远端）");
+    tab->pathEdit->setObjectName("pathEdit");
+    tab->pathEdit->setPlaceholderText("未连接（点连接按钮打开远端）");
     tab->pathEdit->setReadOnly(true);
     tab->pathEdit->setClearButtonEnabled(true);
-    tab->connectBtn = new QPushButton("连接...", remoteBar);
-    tab->disconnectBtn = new QPushButton("断开", remoteBar);
-    tab->upBtn = new QPushButton("向上", remoteBar);
-    tab->refreshBtn = new QPushButton("刷新", remoteBar);
-    tab->cmdBtn = new QPushButton("命令", remoteBar);
-    tab->cmdBtn->setToolTip("在服务器上执行 shell 命令（复用当前连接）");
+    const QColor glyph = palette().color(QPalette::Text);
+    const QSize glyphSize(18, 18);
+    auto makeIconBtn = [&](UiIcon kind, const QString& tip) {
+        auto* b = new QPushButton(remoteBar);
+        b->setObjectName("iconBtn");
+        b->setIcon(uiIcon(kind, glyph));
+        b->setIconSize(glyphSize);
+        b->setToolTip(tip);
+        b->setCursor(Qt::PointingHandCursor);
+        b->setFocusPolicy(Qt::NoFocus);
+        return b;
+    };
+    // Connect stays the single accent-colored action in the address bar.
+    tab->connectBtn = new QPushButton(remoteBar);
+    tab->connectBtn->setObjectName("primaryBtn");
+    tab->connectBtn->setIcon(uiIcon(UiIcon::Connect, QColor("#0d1418")));
+    tab->connectBtn->setIconSize(glyphSize);
+    tab->connectBtn->setToolTip("连接...");
+    tab->connectBtn->setCursor(Qt::PointingHandCursor);
+    tab->disconnectBtn = makeIconBtn(UiIcon::Disconnect, "断开连接");
+    tab->upBtn = makeIconBtn(UiIcon::Up, "返回上一级");
+    tab->refreshBtn = makeIconBtn(UiIcon::Refresh, "刷新当前目录");
+    tab->cmdBtn = makeIconBtn(UiIcon::Command,
+                              "在服务器上执行 shell 命令（复用当前连接）");
+    // The terminal button's label toggles between 终端 / 关闭终端 elsewhere,
+    // so it keeps its text and only gains an icon.
     tab->termBtn = new QPushButton("终端", remoteBar);
+    tab->termBtn->setIcon(uiIcon(UiIcon::Terminal, glyph));
+    tab->termBtn->setIconSize(glyphSize);
     tab->termBtn->setToolTip("打开交互式终端（SSH shell，支持 vi/top/颜色）");
     tab->disconnectBtn->setEnabled(false);
     tab->upBtn->setEnabled(false);
@@ -1383,7 +1458,7 @@ MainWindow::RemoteTab* MainWindow::addRemoteTab() {
     tab->table = new QTableView(page);
     tab->table->setModel(tab->proxy);
     tab->table->verticalHeader()->setSectionResizeMode(QHeaderView::Fixed);
-    tab->table->verticalHeader()->setDefaultSectionSize(22);
+    tab->table->verticalHeader()->setDefaultSectionSize(26);
     tab->table->setShowGrid(false);
     tab->table->setAlternatingRowColors(true);
     tab->table->setSelectionBehavior(QAbstractItemView::SelectRows);
@@ -2369,10 +2444,11 @@ void MainWindow::setDuScanActive(RemoteFsModel* model, bool active) {
         // glyphs (the default QPushButton frame + padding eat the rest), so
         // use a flat borderless style and let the button take its sizeHint.
         stopDuBtn_->setStyleSheet(
-            "QPushButton#stopDuBtn { color: #ff8a80; font-weight: bold; "
-            "border: none; background: transparent; padding: 0px 8px; }"
-            "QPushButton#stopDuBtn:hover { color: #ffb4a8; }"
-            "QPushButton#stopDuBtn:disabled { color: #8a7370; }");
+            QString("QPushButton#stopDuBtn { color: %1; font-weight: 600; "
+                    "border: none; background: transparent; padding: 0px 8px; }"
+                    "QPushButton#stopDuBtn:hover { color: #ffb4a8; }"
+                    "QPushButton#stopDuBtn:disabled { color: #8a7370; }")
+                .arg(QString::fromUtf8(kDanger)));
         stopDuBtn_->setToolTip(
             "立即停止正在进行的目录大小统计（也可用紧急停止 Ctrl+Shift+X）");
         if (statusBar()->minimumHeight() < 24)
@@ -3580,14 +3656,19 @@ void MainWindow::refreshTransferItem(std::uint64_t jobId,
             }
             // Upload = teal, download = blue, done = green, fail = red,
             // paused = gray.
-            QString chunk;
-            if (ui.state == TransferState::Failed) chunk = "#f48771";
-            else if (ui.state == TransferState::Done) chunk = "#4ec9b0";
-            else if (ui.state == TransferState::Skipped) chunk = "#9d9d9d";
-            else if (effectivePaused) chunk = "#9d9d9d";
-            else if (ui.state == TransferState::Canceled) chunk = "#6a6a6a";
-            else if (ui.direction == "下载") chunk = "#569cd6";
-            else chunk = "#2ea8c0";
+            QString chunk = QString::fromUtf8(kAccent);
+            if (ui.state == TransferState::Failed)
+                chunk = QString::fromUtf8(kDanger);
+            else if (ui.state == TransferState::Done)
+                chunk = QString::fromUtf8(kSuccess);
+            else if (ui.state == TransferState::Skipped || effectivePaused)
+                chunk = QString::fromUtf8(kMuted);
+            else if (ui.state == TransferState::Canceled)
+                chunk = "#626b76";
+            else if (ui.direction == "下载")
+                chunk = "#569cd6";
+            else
+                chunk = QString::fromUtf8(kAccent);
             bar->setStyleSheet(
                 QString("QProgressBar::chunk { background-color: %1; }")
                     .arg(chunk));

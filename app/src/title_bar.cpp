@@ -21,7 +21,7 @@ QIcon makeWindowGlyph(char kind) {
     pm.fill(Qt::transparent);
     QPainter p(&pm);
     p.setRenderHint(QPainter::Antialiasing, true);
-    const QColor c(0xd4, 0xd4, 0xd4);
+    const QColor c(kText);
     QPen pen(c, 2.2, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
     p.setPen(pen);
 
@@ -58,13 +58,13 @@ TitleBar::TitleBar(QWidget* parent) : QWidget(parent) {
     setObjectName("titleBar");
 
     auto* lay = new QHBoxLayout(this);
-    lay->setContentsMargins(10, 0, 0, 0);
+    // Leave room for the app mark drawn in paintEvent (x = 12..30).
+    lay->setContentsMargins(36, 0, 0, 0);
     lay->setSpacing(0);
 
     // App mark (drawn in paintEvent) + title text.
     title_ = new QLabel(this);
     title_->setObjectName("titleBarText");
-    lay->addSpacing(4);
     lay->addWidget(title_);
     lay->addStretch(1);
 
@@ -203,14 +203,21 @@ void TitleBar::paintEvent(QPaintEvent*) {
     p.setPen(QColor(kBorder));
     p.drawLine(0, height() - 1, width(), height() - 1);
 
-    // App mark: a small teal glyph at the left.
+    // App mark: a rounded accent tile with two opposing transfer arrows.
     const qreal cy = height() / 2.0;
     const qreal x = 12.0;
-    QPen pen(QColor(kAccent), 2.0, Qt::SolidLine, Qt::RoundCap);
-    p.setPen(pen);
-    // Two short diagonal strokes forming a subtle "transfer" mark.
-    p.drawLine(QPointF(x, cy - 5), QPointF(x + 6, cy - 1));
-    p.drawLine(QPointF(x, cy + 5), QPointF(x + 6, cy + 1));
+    p.setPen(Qt::NoPen);
+    p.setBrush(QColor(kAccent));
+    p.drawRoundedRect(QRectF(x, cy - 9, 18, 18), 5, 5);
+    QPen arrow(QColor("#0d1418"), 1.8, Qt::SolidLine, Qt::RoundCap,
+               Qt::RoundJoin);
+    p.setPen(arrow);
+    p.drawLine(QPointF(x + 4, cy - 3), QPointF(x + 14, cy - 3));
+    p.drawPolyline(QPolygonF{{x + 11, cy - 6}, {x + 14, cy - 3},
+                             {x + 11, cy}});
+    p.drawLine(QPointF(x + 4, cy + 3), QPointF(x + 14, cy + 3));
+    p.drawPolyline(QPolygonF{{x + 7, cy}, {x + 4, cy + 3},
+                             {x + 7, cy + 6}});
 }
 
 }  // namespace ftpflow
