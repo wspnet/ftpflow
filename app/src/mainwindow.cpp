@@ -48,6 +48,7 @@
 #include <QKeySequence>
 #include <QRegularExpression>
 #include <QRegularExpressionValidator>
+#include <QScreen>
 #include <QStyledItemDelegate>
 #include <QStyleOptionViewItem>
 #include <QTabBar>
@@ -4210,16 +4211,32 @@ void MainWindow::refreshAccountButton() {
             QString("%1（%2）· 独立的会员站点列表")
                 .arg(memberName_, memberLevel_));
     }
+    // A small caret makes it obvious that this opens a drop-down menu.
+    accountBtn_->setText(accountBtn_->text() + QStringLiteral("  ▾"));
 }
 
 void MainWindow::onAccountMenu() {
     QMenu menu(this);
 
-    // Pop upward from the corner button (it sits in the bottom bar).
+    // Drop DOWN from the account button, which now lives in the top toolbar.
+    // Clamp to the screen so the whole menu stays visible near an edge.
     auto execMenu = [this, &menu]() -> QAction* {
         menu.ensurePolished();
-        const int mh = menu.sizeHint().height();
-        return menu.exec(accountBtn_->mapToGlobal(QPoint(0, -mh)));
+        menu.setMinimumWidth(qMax(220, accountBtn_->width()));
+        const QSize hint = menu.sizeHint();
+        QPoint pos = accountBtn_->mapToGlobal(
+            QPoint(0, accountBtn_->height() + 2));
+        QScreen* screen = QApplication::screenAt(pos);
+        const QRect avail = screen
+                                ? screen->availableGeometry()
+                                : QApplication::primaryScreen()->availableGeometry();
+        if (pos.x() + hint.width() > avail.right())
+            pos.setX(avail.right() - hint.width());
+        if (pos.y() + hint.height() > avail.bottom())
+            pos.setY(accountBtn_->mapToGlobal(QPoint(0, 0)).y() - hint.height());
+        if (pos.x() < avail.left()) pos.setX(avail.left());
+        if (pos.y() < avail.top()) pos.setY(avail.top());
+        return menu.exec(pos);
     };
 
     // A locked startup session: the member site list has NOT been loaded.
