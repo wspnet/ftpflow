@@ -388,7 +388,9 @@ private:
     // overall completion bar.
     QLabel* transferStatLabel_ = nullptr;
     QProgressBar* queueProgress_ = nullptr;
-    // Always-visible bottom summary strip (concept's queue card).
+    // Bottom queue summary strip: hidden when idle, shown while a batch of
+    // transfers (or a scan feeding it) is active.
+    QWidget* summaryWrap_ = nullptr;
     QLabel* queuedRunLabel_ = nullptr;
     QLabel* doneLabel_ = nullptr;
     QLabel* queueRateLabel_ = nullptr;

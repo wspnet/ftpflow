@@ -1491,14 +1491,14 @@ void MainWindow::buildUi() {
     // statusLabel_ and are never covered by a temporary showMessage().
     statusBar()->addPermanentWidget(transferStatLabel_);
 
-    // Always-visible queue summary card: the concept's bottom progress strip.
-    // It stays on screen even when the detailed transfer dock is hidden, so
-    // the workspace never ends in an abrupt empty edge.
-    auto* summaryWrap = new QWidget(this);
-    auto* wrapLay = new QHBoxLayout(summaryWrap);
+    // Queue summary card (the concept's bottom progress strip). It only
+    // appears while a transfer batch is active; an idle window shows no
+    // empty "进行中 0 / 已完成 0" strip.
+    summaryWrap_ = new QWidget(this);
+    auto* wrapLay = new QHBoxLayout(summaryWrap_);
     wrapLay->setContentsMargins(12, 4, 12, 10);
     wrapLay->setSpacing(0);
-    auto* queueSummary = makeCard(summaryWrap, "queueSummary");
+    auto* queueSummary = makeCard(summaryWrap_, "queueSummary");
     auto* summaryLay = new QHBoxLayout(queueSummary);
     summaryLay->setContentsMargins(16, 10, 16, 10);
     summaryLay->setSpacing(14);
@@ -1521,7 +1521,8 @@ void MainWindow::buildUi() {
     queueRateLabel_->setObjectName("queueRate");
     summaryLay->addWidget(queueRateLabel_);
     wrapLay->addWidget(queueSummary);
-    shellLay->addWidget(summaryWrap);
+    summaryWrap_->hide();
+    shellLay->addWidget(summaryWrap_);
 
     // Startup placeholder; refreshStatusBar() takes over on the first
     // directory change. Engine diagnostics belong in the message log, not
@@ -4181,6 +4182,9 @@ void MainWindow::updateTransferTabCounts() {
         doneLabel_->setText(QStringLiteral("已完成 %1").arg(n(done)));
     const bool scanning = activeScans_ > 0;
     const bool live = scanning || waiting > 0 || running > 0;
+    // The strip is a progress affordance, not a permanent fixture: keep the
+    // idle window clean and reveal it only while a batch is in flight.
+    if (summaryWrap_) summaryWrap_->setVisible(live);
     if (!scanning && total == 0) {
         transferStatLabel_->hide();
         queueProgress_->setValue(0);   // keep the strip intact when idle
