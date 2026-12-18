@@ -191,7 +191,7 @@ void ConnectDialog::buildUi() {
     // otherwise the layout squeezes the multi-line 备注 editor down to a
     // single clipped line. The final size is set at the end of buildUi()
     // from the available screen geometry.
-    setMinimumHeight(760);
+    setMinimumHeight(720);
 
     // ---- left column: searchable site tree (XTerminal-style grouping) ----
     auto* left = new QWidget(this);
@@ -360,12 +360,9 @@ void ConnectDialog::buildUi() {
 
     note_ = new QPlainTextEdit(right);
     note_->setPlaceholderText("备注（可选，多行）\n粘贴含网址/IP/账号/密码的文本后点「智能填充」可自动识别");
-    // ~8 lines: enough to read a pasted multi-line connection snippet and
-    // use 智能填充. Growing (rather than fixed) means spare vertical room
-    // goes to the remark box instead of being wasted between rows.
-    note_->setMinimumHeight(160);
-    note_->setMaximumHeight(300);
-    note_->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    // A modest ~7-line box: readable, but it should not swallow the spare
+    // vertical space and dominate the form.
+    note_->setFixedHeight(150);
     smartFillBtn_ = new QPushButton("智能填充", right);
     smartFillBtn_->setToolTip("识别备注框里的网址、IP、FTP 账号、密码并自动填入对应字段");
     auto* noteRow = new QHBoxLayout;
@@ -481,13 +478,13 @@ void ConnectDialog::buildUi() {
     connect(smartFillBtn_, &QPushButton::clicked, this,
             &ConnectDialog::onSmartFill);
 
-    // Size for the SFTP (all rows visible) case. With a tall enough screen
-    // the whole form fits without a scrollbar; on smaller screens the scroll
-    // area takes over rather than clipping the remark field.
+    // Size for the SFTP (all rows visible) case. Keep the form compact: the
+    // remark box is fixed-height, so a taller window would only add dead
+    // space below the fields. On smaller screens the scroll area takes over.
     const QRect avail = QApplication::primaryScreen()
                             ? QApplication::primaryScreen()->availableGeometry()
                             : QRect(0, 0, 1280, 960);
-    const int wantedHeight = 940;
+    const int wantedHeight = 800;
     resize(860, qMin(wantedHeight, qMax(minimumHeight(), avail.height() - 60)));
 
     rebuildSiteTree();
